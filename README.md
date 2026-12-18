@@ -25,7 +25,7 @@ Your personal **YouTube Music** feeds as a native 3D radio station (**YT MUSIC**
 | :--- | :--- | :--- | :--- |
 | **Next Track** | `B` | `R3 + D-Pad Right` | `Ctrl + Right` / `Media Next` |
 | **Previous Track** | `X` | `R3 + D-Pad Left` | `Ctrl + Left` / `Media Prev` |
-| **Switch Feed** | `RS` (Right Stick click) | `R3 + D-Pad Up` | `Ctrl + Up` |
+| **Switch Feed** | `RT` (Right Trigger) | `R3 + D-Pad Up` | `Ctrl + Up` |
 | **Voice Search (PTT)** | Hold `Start` (`≡`) | — | Hold `Ctrl + Space` |
 | **Shuffle Queue** | — | `R3 + D-Pad Down` | `Ctrl + Down` |
 

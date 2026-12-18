@@ -52,9 +52,10 @@ const CTRL_X: &[(&str, u32)] = &[
     ("INPUT_CONTEXT_X", 0xE3BF_959B),
     ("INPUT_FRONTEND_X", 0x6DB8_C62F),
 ];
-const CTRL_RS: &[(&str, u32)] = &[
-    ("INPUT_FRONTEND_RS", 0x7DA4_8D2A),
-    ("INPUT_LOOK_BEHIND", 0x9959_A6F0),
+const CTRL_RT: &[(&str, u32)] = &[
+    ("INPUT_FRONTEND_RT", 0x6FED_71BC),
+    ("INPUT_CONTEXT_RT", 0x07B8_BEAF),
+    ("INPUT_VEH_ACCELERATE", 0x5B9F_D4E2),
 ];
 const CTRL_START: &[(&str, u32)] = &[
     ("INPUT_FRONTEND_PAUSE", 0xD82E_0BD2),
@@ -302,7 +303,7 @@ pub unsafe fn sync_wheel_prompts(base: usize, show: bool, voice_listening: bool)
             && check_bytes(base + RVA_PROMPT_UNREG_ORIENTATION, ENTRY_PROMPT_UNREG_ORIENTATION);
         st.slots[0].ptr = unsafe { create_wheel_prompt(base, sys, 10, PROMPT_ID_NEXT, CTRL_B, "Next Track") };
         st.slots[1].ptr = unsafe { create_wheel_prompt(base, sys, 11, PROMPT_ID_PREV, CTRL_X, "Prev Track") };
-        st.slots[2].ptr = unsafe { create_wheel_prompt(base, sys, 12, PROMPT_ID_FEED, CTRL_RS, "Switch Feed") };
+        st.slots[2].ptr = unsafe { create_wheel_prompt(base, sys, 12, PROMPT_ID_FEED, CTRL_RT, "Switch Feed") };
         st.slots[3].ptr = unsafe { create_wheel_prompt(base, sys, 13, PROMPT_ID_VOICE, CTRL_START, "Voice Search") };
         st.ok = st.slots[..3].iter().all(|s| is_canon_ptr(s.ptr));
         log_line(&format!("[prompts] Native Radio Wheel CUiPrompts ready={} horiz={}", st.ok, st.orient_ok));

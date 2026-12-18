@@ -1020,19 +1020,26 @@ class YtMusicRadio:
             return track.stream_url
         url = f"https://music.youtube.com/watch?v={track.video_id}"
         fmt = "bestaudio[protocol=https]/bestaudio/best"
-        # Prefer direct HTTPS audio cookie-free first (fast, no PO-token SABR); fall back to cookies if configured!
+        # Prefer fresh direct HTTPS audio cookie-free (fast, no PO-token SABR / broken deno n-challenge).
+        # On 403 retry (`force_cookies=True`), bypass stale cache and try fresh `android_vr`/`ios` + default
+        # cookie-free BEFORE falling back to browser cookies!
         ck_args = _ytdlp_cookie_args()
-        attempts = [
-            ["yt-dlp", "-f", fmt, "--no-playlist", "--no-warnings",
-             "--print", "%(artist,uploader,channel)s\t%(track,title)s\t%(url)s\t%(thumbnail)s", url],
+        a_default = [
+            "yt-dlp", "-f", fmt, "--no-playlist", "--no-warnings",
+            "--print", "%(artist,uploader,channel)s\t%(track,title)s\t%(url)s\t%(thumbnail)s", url,
         ]
+        a_alt = [
+            "yt-dlp", "--extractor-args", "youtube:player_client=android_vr,ios,tv_embedded",
+            "-f", fmt, "--no-playlist", "--no-warnings",
+            "--print", "%(artist,uploader,channel)s\t%(track,title)s\t%(url)s\t%(thumbnail)s", url,
+        ]
+        attempts = [a_alt, a_default] if force_cookies else [a_default, a_alt]
         if ck_args:
             attempts.append(
-                ["yt-dlp", *ck_args, "-f", fmt, "--no-playlist", "--no-warnings",
+                ["yt-dlp", *ck_args, "--extractor-args", "youtube:player_client=tv_embedded,mweb,web",
+                 "-f", fmt, "--no-playlist", "--no-warnings",
                  "--print", "%(artist,uploader,channel)s\t%(track,title)s\t%(url)s\t%(thumbnail)s", url]
             )
-        if force_cookies and ck_args:
-            attempts = [attempts[-1]]
         for cmd in attempts:
             try:
                 r = subprocess.run(cmd, capture_output=True, text=True, timeout=22)

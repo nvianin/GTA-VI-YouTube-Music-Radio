@@ -192,15 +192,19 @@ fn is_game_focused() -> bool {
     }
 }
 
-fn read_xinput_buttons() -> u16 {
+fn read_xinput_state() -> (u16, bool) {
     let mut mask = 0u16;
+    let mut rt = false;
     for idx in 0..4u32 {
         let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
         if unsafe { XInputGetState(idx, &mut st) } == 0 {
             mask |= st.Gamepad.wButtons;
+            if st.Gamepad.bRightTrigger > 110 {
+                rt = true;
+            }
         }
     }
-    mask
+    (mask, rt)
 }
 
 // =========================================================================
@@ -1489,7 +1493,7 @@ pub fn run_main_loop(base: usize, cfg: Config) {
             YT_WAS_TUNED.store(active, Ordering::Release);
 
             let kbd_focused = is_game_focused() && !paused;
-            let pad = if !paused { read_xinput_buttons() } else { 0 };
+            let (pad, rt_down) = if !paused { read_xinput_state() } else { (0, false) };
             let dpad_left = (pad & 0x0004) != 0;
             let r3_down = (pad & 0x0080) != 0;
             if !dpad_left {
@@ -1521,7 +1525,7 @@ pub fn run_main_loop(base: usize, cfg: Config) {
                     || (pad_r3 && (pad & 0x0004) != 0)
                     || (ctrl && unsafe { GetAsyncKeyState(0x25) } < 0)
                     || (kbd_focused && unsafe { GetAsyncKeyState(0xB1) } < 0);
-                let k_feed = (pad_wheel && r3_down)
+                let k_feed = (pad_wheel && rt_down)
                     || (pad_r3 && (pad & 0x0001) != 0)
                     || (ctrl && unsafe { GetAsyncKeyState(0x26) } < 0);
                 let k_shuf = (pad_r3 && (pad & 0x0002) != 0)
