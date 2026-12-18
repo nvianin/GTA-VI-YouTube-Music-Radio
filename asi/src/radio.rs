@@ -894,13 +894,16 @@ unsafe extern "win64" fn hk_qol_update_personal_emitters(g_radio: usize) {
         return;
     }
 
-    let is_conv_fn: unsafe extern "C" fn(u8) -> u8 =
-        unsafe { std::mem::transmute(base + RVA_IS_ANY_CONVERSATION_PLAYING) };
-    DIALOGUE_ACTIVE.store(unsafe { is_conv_fn(0) } != 0, Ordering::Relaxed);
-
     let now = wall_now_ms();
     let cur_veh = unsafe { *((g_radio + 0xF90) as *const usize) };
     let prev_veh = QOL_PREV_VEH.swap(cur_veh, Ordering::AcqRel);
+
+    // Only counter-lift GTA VI's -11 dB car-dialogue submix duck while actually in a vehicle;
+    // on foot / Earbuds (e.g. shops), ambient clerk/NPC conversations do NOT duck Earbuds,
+    // so boosting by +5 dB on `IS_ANY_CONVERSATION_PLAYING` caused volume pumping!
+    let is_conv_fn: unsafe extern "C" fn(u8) -> u8 =
+        unsafe { std::mem::transmute(base + RVA_IS_ANY_CONVERSATION_PLAYING) };
+    DIALOGUE_ACTIVE.store(is_canon_ptr(cur_veh) && unsafe { is_conv_fn(0) } != 0, Ordering::Relaxed);
 
     let (veh_emitter, veh_on, veh_is_yt) = if is_canon_ptr(cur_veh) {
         let get_em: unsafe extern "C" fn(usize) -> usize =
