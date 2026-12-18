@@ -1,0 +1,69 @@
+# GTA VI YouTube Music Radio
+
+Your personal **YouTube Music** feeds as a native 3D radio station (**YT MUSIC**) on GTA VI's radio wheel — played through the game's own 48 kHz audio mixer, with **live album covers**, **native GTA VI `CUiPrompt` wheel controls**, **SponsorBlock intro skipping**, and **Windows + Linux/Proton** support.
+
+> Built for GTA VI Xbox Series build **1.0.2.1** under **VODKA / Larp / ViceHook**.
+
+## Features
+
+- **Native 3D GTA VI Audio** — injects stereo 48 kHz PCM directly into `audWavePlayer::GenerateFrame`, so music plays from real car speakers (with door occlusion & outside muffle), **Earbuds on foot**, and **world/apartment radios**.
+- **Personal YouTube Music Feeds & Custom Playlists** — streams your *My Supermix*, *Replay Mix*, *Listen Again*, and *Liked Music* via auto-detected browser cookies (`browser = "auto"`) or a Netscape `cookies.txt` file (`cookies_file`, ideal on Windows when Chrome/Edge locks its DB), plus any custom YouTube/YouTube Music `playlists = [...]` URLs (public playlists work cookie-free!).
+- **Live Album Covers on the Radio Wheel** — automatically fetches each track's cover art, trims black letterbox bars, renders crisp 256×256 RGBA8 artwork, and hot-swaps the wheel tile's Placed SRV via a 4-slot low-40-bit UMA ring (zero WinRT dependency — works identically on Windows & Linux/Proton).
+- **Live Song Title & Artist Everywhere** — hooks both car wheel helpers (`0x04C0_BBD0` / `0x04C0_BD00`) and world-radio stream-key functions (`0x04C0_BC70` / `0x04C0_BDA0`).
+- **Native GTA VI `CUiPrompt` Wheel Controls** — displays genuine GTA VI bottom-row horizontal prompts (`0x022D_D400`) while the Radio Wheel is actually open (`0x0745_178C > 0`, never popping during radio-locked missions), setting `type_mask |= 1 << 18` at `CUiPrompt + 0xC60` (bypassing `CPromptSystem::CheckPromptRejection` @ `0x1406FA320`) and leaving `A` untouched for vanilla Radio On/Off.
+- **Instant Next / Previous Skips (< 50 ms)** — 4-second RAM PCM pre-decoder (`PrebufferedStream`) keeps Next (`+1`) and Previous (`-1`) pre-decoded in memory while pre-resolving `+2/+3`.
+- **SponsorBlock Auto-Skip** — skips non-music intros, outros, and intermissions from music videos automatically.
+- **Pause / Map Beat-Freeze** — freezes playback on the exact beat when the Pause Menu or Map is open (`0x0744_62F0`).
+- **Seamless Car ↔ Earbuds Continuity & Exact-Beat Resume** (configurable in `yt_music_radio.toml`) — exiting a vehicle while listening to **YT MUSIC** automatically continues playback in your **Earbuds** if you are wearing them (`car_to_earbuds = true`), and entering a new vehicle within `auto_resume_secs` seconds (default `20`, `0` = off) automatically resumes **YT MUSIC** right where you left off (holding the stream paused on the exact beat for up to 90s instead of restarting tracks from `0:00`), while always respecting manual station switches or turning the radio off.
+- **Configurable Dialogue Audio Dip** (`dialogue_dip_db = -6.0`) — customize how much YT MUSIC dips during in-game conversations (`0.0` = no dip, `-6.0` = gentle dip, `-11.0` = vanilla GTA VI dip).
+- **In-Game Voice Search (`Hold D-Pad Left + Hold Start`)** — speak any song or artist right from the Radio Wheel (with crisp in-radio chimes & automatic music ducking while speaking) to play it immediately and auto-build a matching YouTube Music Song Radio queue. Supports custom HTTP STT endpoints (`stt_url`), local offline `faster-whisper`, or zero-key `SpeechRecognition`.
+- **In-Car Dance Groove** — characters dance/head-bob along to YT MUSIC.
+
+## Controls
+
+| Action | Radio Wheel held (`D-Pad Left`) | Wheel-less Quick-Skip (`R3` held) | Keyboard |
+| :--- | :--- | :--- | :--- |
+| **Next Track** | `B` | `R3 + D-Pad Right` | `Ctrl + Right` / `Media Next` |
+| **Previous Track** | `X` | `R3 + D-Pad Left` | `Ctrl + Left` / `Media Prev` |
+| **Switch Feed** | `RS` (Right Stick click) | `R3 + D-Pad Up` | `Ctrl + Up` |
+| **Voice Search (PTT)** | Hold `Start` (`≡`) | — | Hold `Ctrl + Space` |
+| **Shuffle Queue** | — | `R3 + D-Pad Down` | `Ctrl + Down` |
+
+## Requirements
+
+- **GTA VI 1.0.2.1** running via **VODKA**, **Larp**, or **ViceHook** (Windows or Linux/Proton)
+- **Python 3.10+**, **`ffmpeg`** on `PATH`, and `pip install -r daemon/requirements.txt` (`yt-dlp`, `Pillow`)
+
+## Quick Start
+
+1. Copy `yt_music_radio.asi`, `yt_music_radio.toml`, and `daemon/yt_music_daemon.py` into your runtime's `mods/` folder (e.g. `Larp/mods/`).
+2. *(Optional)* Edit `yt_music_radio.toml` to add custom `playlists`, set `cookies_file = "cookies.txt"` (if Chrome/Edge locks cookies on Windows), or tweak `dialogue_dip_db`, `car_to_earbuds`, and `auto_resume_secs`.
+3. Start the loopback daemon (on Windows, `auto_start_daemon = true` spawns it automatically if `yt_music_daemon.py` is next to the `.asi`, or double-click `start_daemon.bat`; on Linux/Steam Deck run `./start_daemon.sh` or `python3 daemon/yt_music_daemon.py`):
+   ```bash
+   python3 daemon/yt_music_daemon.py
+   ```
+4. Launch GTA VI and tune to **YT MUSIC** on the Radio Wheel (in a car, on Earbuds, or on a world radio). If the daemon isn't running, the Radio Wheel displays `Daemon offline — Run yt_music_daemon.py`.
+
+> **Note on coexistence:** Because both this mod and `GTA-VI-Spotify-Radio` hook `FN_ROW_SCAN` (`0x0246_2970`) to render custom wheel icons, run only one of the two radio mods at a time.
+
+## Building From Source
+
+```bash
+cd asi
+rustup target add x86_64-pc-windows-gnu
+cargo build --release --target x86_64-pc-windows-gnu
+cp target/x86_64-pc-windows-gnu/release/yt_music_radio.dll ../yt_music_radio.asi
+```
+
+## Architecture & Credits
+
+- `asi/src/radio.rs` — station injection into `g_RadioAudioEntity`, `audWavePlayer::GenerateFrame` vtable hook, `CText::Get`, wheel metadata + world-radio stream-key caves, `FN_ROW_SCAN` (`0x0246_2970`), and dance groove hooks.
+- `asi/src/cover.rs` — zero-detour Placed SRV (`0x04EC_C800`) 256×256 linear RGBA8 texture hot-swap on `audio_mix_vyb_01` with 4-slot low-40-bit UMA ring.
+- `asi/src/prompts.rs` — native `CPromptSystem` (`0x09E2_5800`) wheel prompts with `type_mask |= 1 << 18`.
+- `daemon/yt_music_daemon.py` — cross-platform Python bridge serving 48 kHz stereo PCM (`127.0.0.1:8793`) and HTTP `/meta`, `/art`, `/next`, `/prev`, `/feed`, `/shuffle`, `/pause` (`127.0.0.1:8794`).
+
+Huge thanks to **[c4k3ss/GTA-VI-Spotify-Radio](https://github.com/c4k3ss/GTA-VI-Spotify-Radio)**, **[vantajem/GTA-VI-Spotify-Radio-Linux](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux)**, and **[fxceless/VISF](https://github.com/fxceless/VISF)** for pioneering GTA VI radio/prompt reverse engineering.
+
+## License
+
+MIT

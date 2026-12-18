@@ -1,0 +1,29 @@
+[package]
+name = "yt_music_radio"
+version = "1.0.0"
+edition = "2021"
+description = "Native YouTube Music 3D radio station for GTA VI (1.0.2.1 under VODKA/Larp/ViceHook) with live album covers, native CUiPrompt wheel controls, and Windows + Linux/Proton support"
+license = "MIT"
+repository = "https://github.com/nvianin/GTA-VI-YouTube-Music-Radio"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_System_Diagnostics_Debug",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_XboxController",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = "symbols"
+panic = "abort"

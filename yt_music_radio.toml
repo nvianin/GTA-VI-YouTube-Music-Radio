@@ -1,0 +1,60 @@
+# GTA VI YouTube Music Radio configuration
+# Place next to yt_music_radio.asi (e.g. Larp/mods/ or mods/)
+
+[radio]
+# Browser to read YouTube Music cookies from:
+#   "auto" (default: detects Firefox -> Chrome -> Brave -> Edge -> Chromium, or falls back to public mixes)
+#   or explicitly "firefox", "chrome", "chromium", "brave", "edge", or "none"
+browser = "auto"
+
+# Optional path to a Netscape cookies.txt file (relative to this TOML or absolute).
+# Recommended on Windows if Chrome/Edge locks its cookie database while open.
+cookies_file = ""
+
+# Optional custom YouTube / YouTube Music playlists added to the front of Switch Feed rotation.
+# Format: "URL" or "Display Name|URL" (public playlists work even without cookies!)
+playlists = [
+    # "Vice Cruise|https://music.youtube.com/playlist?list=PL...",
+]
+
+# Auto-launch yt_music_daemon.py silently on Windows if the daemon is not already running
+auto_start_daemon = true
+
+# Loopback ports shared between yt_music_radio.asi and yt_music_daemon.py
+pcm_port = 8793
+http_port = 8794
+
+# Show live album cover art on the Radio Wheel icon (falls back to YT Music emblem)
+album_art = true
+
+# Skip non-music intros / outros via SponsorBlock API
+sponsorblock = true
+
+# Show native GTA VI bottom-right CUiPrompt hints while holding the Radio Wheel
+native_prompts = true
+
+# Enable in-car character head-bob / dance groove on YT MUSIC
+dance_groove = true
+
+# Volume trim in dB relative to vanilla stations (0.0 = matched)
+volume_db = 0.0
+
+# Music dip in dB during in-game dialogue/conversations (-18.0 to 0.0):
+#   0.0 = no dip (stays full volume), -6.0 = gentle dip (default), -11.0 = vanilla GTA VI dip
+dialogue_dip_db = -6.0
+
+# Seamlessly continue YT MUSIC in your Earbuds when exiting a vehicle (only if wearing Earbuds)
+car_to_earbuds = true
+
+# Auto-resume YT MUSIC on entering a vehicle if you were listening within this many seconds
+# (from a previous vehicle or from Earbuds). Set to 0 to disable.
+auto_resume_secs = 20
+
+# Voice Search (Hold D-Pad Left + Hold Start, or Ctrl+Space): speak a song name to play it + Song Radio!
+voice_search = true
+# STT backend: "auto" (stt_url -> faster-whisper -> Google SpeechRecognition), "url", "faster-whisper", or "google"
+stt_backend = "auto"
+# Optional custom HTTP STT endpoint (e.g. local whisper.cpp /inference, OpenAI /v1/audio/transcriptions, or Parakeet /transcribe)
+stt_url = ""
+# Optional language hint ("en", "fr", ...); leave empty for auto-detect
+stt_lang = ""

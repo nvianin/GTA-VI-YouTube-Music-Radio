@@ -1,0 +1,8 @@
+/asi/target/
+*.log
+*.asi
+*.dll
+cookies.txt
+__pycache__/
+*.pyc
+.DS_Store
