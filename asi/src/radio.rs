@@ -1494,9 +1494,7 @@ pub fn run_main_loop(base: usize, cfg: Config) {
             } else if !r3_down {
                 wheel_open_first = true;
             }
-            const RVA_WHEEL_MODAL_ACTIVE_COUNT: usize = 0x0745_178C;
-            let wheel_ui_open = is_readable(base + RVA_WHEEL_MODAL_ACTIVE_COUNT, 4)
-                && unsafe { *((base + RVA_WHEEL_MODAL_ACTIVE_COUNT) as *const u32) } > 0;
+            let wheel_ui_open = is_hud_quick_select_open(base);
             let pad_wheel = wheel_ui_open && ((dpad_left && wheel_open_first) || world_wheel_yt);
 
             if CFG_NATIVE_PROMPTS.load(Ordering::Relaxed) {
@@ -1562,6 +1560,66 @@ pub fn run_main_loop(base: usize, cfg: Config) {
         }
         unsafe { Sleep(35) };
     }
+}
+
+/// Exact read-only replica of GTA VI's `IsQuickSelectWheelOpen` (`0x1420E6350` -> `0x1400E87B0` -> `0x145229570`).
+/// True ONLY while `hud_quick_select` (`0x2C79_0E9C` in `CUiHudManager 0x0999_ABD8`) is genuinely open.
+fn is_hud_quick_select_open(base: usize) -> bool {
+    const RVA_UI_HUD_MGR_PTR: usize = 0x0999_ABD8;
+    const RVA_HUD_STD_STATE_VFN: usize = 0x04DF_8430;
+    const RVA_QUICK_SELECT_ALT_PTR: usize = 0x09DC_62D0;
+    const HUD_QUICK_SELECT: u32 = 0x2C79_0E9C;
+    if !is_canon_ptr(base) {
+        return false;
+    }
+    if is_readable(base + RVA_QUICK_SELECT_ALT_PTR, 8) {
+        let p = unsafe { *((base + RVA_QUICK_SELECT_ALT_PTR) as *const usize) };
+        if is_canon_ptr(p) && is_readable(p + 0x0C, 1) && unsafe { *((p + 0x0C) as *const u8) } != 0 {
+            return true;
+        }
+    }
+    if !is_readable(base + RVA_UI_HUD_MGR_PTR, 8) {
+        return false;
+    }
+    let mgr = unsafe { *((base + RVA_UI_HUD_MGR_PTR) as *const usize) };
+    if !is_canon_ptr(mgr) || !is_readable(mgr + 0x20, 0x10) {
+        return false;
+    }
+    let data = unsafe { *((mgr + 0x20) as *const usize) };
+    let count = unsafe { *((mgr + 0x28) as *const u16) } as usize;
+    if count == 0 || count > 2048 || !is_canon_ptr(data) || !is_readable(data, count * 16) {
+        return false;
+    }
+    let mut lo = 0usize;
+    let mut hi = count;
+    while lo < hi {
+        let mid = lo + ((hi - lo) >> 1);
+        let h = unsafe { *((data + mid * 16) as *const u32) };
+        if h < HUD_QUICK_SELECT {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo >= count {
+        return false;
+    }
+    let entry = data + lo * 16;
+    if unsafe { *(entry as *const u32) } != HUD_QUICK_SELECT {
+        return false;
+    }
+    let comp = unsafe { *((entry + 0x08) as *const usize) };
+    if !is_canon_ptr(comp) || !is_readable(comp, 0x40) {
+        return false;
+    }
+    let vtbl = unsafe { *(comp as *const usize) };
+    if !is_canon_ptr(vtbl) || !is_readable(vtbl + 0x28, 8) {
+        return false;
+    }
+    if unsafe { *((vtbl + 0x28) as *const usize) } != base + RVA_HUD_STD_STATE_VFN {
+        return false;
+    }
+    unsafe { *((comp + 0x3A) as *const u8) == 2 && *((comp + 0x38) as *const u16) == 0 }
 }
 
 pub fn shutdown() {
