@@ -1576,7 +1576,11 @@ class YtMusicRadio:
             self._set_voice_status("Nothing heard", "Hold Start & speak", ttl_s=2.2)
             return
         t0 = time.monotonic()
-        raw_text = self._transcribe_wav_bytes(wav_bytes)
+        raw_text, any_backend = self._transcribe_wav_bytes(wav_bytes)
+        if not any_backend:
+            log("VOICE STT: no backend installed (install SpeechRecognition or faster-whisper, or set stt_url)")
+            self._set_voice_status("Voice STT not set up", "See README (Voice Search)", ttl_s=3.5)
+            return
         query = self._clean_voice_query(raw_text)
         log(f"VOICE STT ({(time.monotonic() - t0)*1000:.0f}ms, rms={loudest:.0f}, gain=x{gain:.1f}): {raw_text!r} -> query={query!r}")
         if not query or query.lower() in ("you", "thank you", "silence", "[blank_audio]"):
@@ -1584,9 +1588,11 @@ class YtMusicRadio:
             return
         self.cmd_search(query)
 
-    def _transcribe_wav_bytes(self, wav_bytes: bytes) -> str:
+    def _transcribe_wav_bytes(self, wav_bytes: bytes) -> tuple[str, bool]:
+        tried_any = False
         # 1. Custom HTTP STT URL (supports raw audio/wav POST and OpenAI/whisper.cpp multipart)
         if STT_URL and STT_BACKEND in ("auto", "url"):
+            tried_any = True
             try:
                 if "/transcriptions" in STT_URL or "/inference" in STT_URL:
                     boundary = "----ytmvoice7f3a"
@@ -1604,7 +1610,7 @@ class YtMusicRadio:
                     payload = json.loads(resp.read().decode("utf-8"))
                 txt = (payload.get("text") or "").strip()
                 if txt:
-                    return txt
+                    return txt, True
             except Exception as ex:
                 log(f"HTTP STT error ({STT_URL}): {ex}")
 
@@ -1612,27 +1618,33 @@ class YtMusicRadio:
         if STT_BACKEND in ("auto", "faster-whisper", "whisper"):
             try:
                 from faster_whisper import WhisperModel  # type: ignore
+                tried_any = True
                 if self._fw_model is None:
                     self._fw_model = WhisperModel("tiny", device="cpu", compute_type="int8")
                 segs, _ = self._fw_model.transcribe(io.BytesIO(wav_bytes), language=STT_LANG or None)
                 txt = " ".join(s.text.strip() for s in segs).strip()
                 if txt:
-                    return txt
-            except Exception:
+                    return txt, True
+            except ImportError:
                 pass
+            except Exception as ex:
+                log(f"faster-whisper error: {ex}")
 
-        # 3. Zero-key Google SpeechRecognition (optional pip install SpeechRecognition)
+        # 3. Zero-key Google SpeechRecognition (pip install SpeechRecognition)
         if STT_BACKEND in ("auto", "google"):
             try:
                 import speech_recognition as sr_mod  # type: ignore
+                tried_any = True
                 rec = sr_mod.Recognizer()
                 with sr_mod.AudioFile(io.BytesIO(wav_bytes)) as src:
                     audio = rec.record(src)
                 kw = {"language": STT_LANG} if STT_LANG else {}
-                return (rec.recognize_google(audio, **kw) or "").strip()
+                return (rec.recognize_google(audio, **kw) or "").strip(), True
+            except ImportError:
+                pass
             except Exception as ex:
                 log(f"SpeechRecognition error: {ex}")
-        return ""
+        return "", tried_any
 
     @staticmethod
     def _clean_voice_query(raw: str) -> str:

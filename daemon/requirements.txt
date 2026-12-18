@@ -1,2 +1,5 @@
 yt-dlp>=2024.12.0
 Pillow>=10.0.0
+# Optional — enables out-of-the-box Voice Search (Hold D-Pad Left + Hold Start):
+sounddevice>=0.4.6
+SpeechRecognition>=3.10.0

@@ -32,7 +32,24 @@ Your personal **YouTube Music** feeds as a native 3D radio station (**YT MUSIC**
 ## Requirements
 
 - **GTA VI 1.0.2.1** running via **VODKA**, **Larp**, or **ViceHook** (Windows or Linux/Proton)
-- **Python 3.10+**, **`ffmpeg`** on `PATH`, and `pip install -r daemon/requirements.txt` (`yt-dlp`, `Pillow`)
+- **Python 3.10+**, **`ffmpeg`** on `PATH`, and `pip install -r daemon/requirements.txt` (`yt-dlp`, `Pillow`, plus `sounddevice` & `SpeechRecognition` for out-of-the-box Voice Search)
+
+## Voice Search Setup (Speech-to-Text)
+
+Voice Search (`Hold D-Pad Left + Hold Start` on gamepad, or `Hold Ctrl + Space` on keyboard) records your microphone while held, ducks the music with soft in-radio chimes, transcribes your request, plays the top YouTube Music match, and queues a matching Song Radio automatically.
+
+It is **100% optional** (`voice_search = false` in `yt_music_radio.toml` disables it) and supports **three portable STT backends** (tried in order when `stt_backend = "auto"`):
+
+1. **Out-of-the-box (Zero API Key — Default)**
+   - Included automatically when you run `pip install -r daemon/requirements.txt` (`sounddevice` for mic capture on Windows/macOS, native `pw-record` / `parecord` / `arecord` on Linux, and `SpeechRecognition` using Google's free web speech endpoint — no API key, no GPU).
+   - Tip: set `stt_lang = "en-US"` or `"fr-FR"` in `yt_music_radio.toml` if you speak a specific language.
+2. **100% Offline Local Whisper (CPU, No Cloud)**
+   - Run `pip install faster-whisper` (downloads the ~75 MB `tiny` int8 model on first use) and optionally set `stt_backend = "faster-whisper"`.
+3. **Custom Self-Hosted HTTP STT Server**
+   - Set `stt_url` in `yt_music_radio.toml` to any local/LAN endpoint:
+     - `whisper.cpp` server (`http://127.0.0.1:8080/inference`, multipart `file`)
+     - OpenAI-compatible server (`http://127.0.0.1:8000/v1/audio/transcriptions`, multipart `file`)
+     - Any raw `POST audio/wav` endpoint returning `{"text": "..."}` (e.g. local Parakeet / Sherpa-ONNX server)
 
 ## Quick Start
 
