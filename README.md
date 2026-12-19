@@ -11,7 +11,7 @@ Your personal **YouTube Music** feeds as a native 3D radio station (**YT MUSIC**
 - **Live Album Covers on the Radio Wheel** — automatically fetches each track's cover art, trims black letterbox bars, renders crisp 256×256 RGBA8 artwork, and hot-swaps the wheel tile's Placed SRV via a 4-slot low-40-bit UMA ring (zero WinRT dependency — works identically on Windows & Linux/Proton).
 - **Live Song Title & Artist Everywhere** — hooks both car wheel helpers (`0x04C0_BBD0` / `0x04C0_BD00`) and world-radio stream-key functions (`0x04C0_BC70` / `0x04C0_BDA0`).
 - **Native GTA VI `CUiPrompt` Wheel Controls** — displays genuine GTA VI bottom-row horizontal prompts (`0x022D_D400`) while `hud_quick_select` (`0x2C79_0E9C` in `CUiHudManager 0x0999_ABD8`) is actually open (never popping during radio-locked missions), setting `type_mask |= 1 << 18` at `CUiPrompt + 0xC60` (bypassing `CPromptSystem::CheckPromptRejection` @ `0x1406FA320`) and leaving `A` untouched for vanilla Radio On/Off.
-- **Instant Next / Previous Skips (< 50 ms)** — 4-second RAM PCM pre-decoder (`PrebufferedStream`) keeps Next (`+1`) and Previous (`-1`) pre-decoded in memory while pre-resolving `+2/+3`.
+- **Instant Next / Previous & Feed Skips (< 2 ms)** — native Rust daemon (`daemon-rs/`) preloads all feeds, every 256×256 album cover (RAM + disk cache), and 5-second PCM RAM prebuffers for current, Next (`+1`), Previous (`-1`), and the next feed's entry track so track & feed switches serve audio in **< 1 ms** (~78 MB RSS). Python fallback (`daemon/yt_music_daemon.py`) also included.
 - **SponsorBlock Auto-Skip** — skips non-music intros, outros, and intermissions from music videos automatically.
 - **Pause / Map Beat-Freeze** — freezes playback on the exact beat when the Pause Menu or Map is open (`0x0744_62F0`).
 - **Seamless Car ↔ Earbuds Continuity & Exact-Beat Resume** (configurable in `yt_music_radio.toml`) — exiting a vehicle while listening to **YT MUSIC** automatically continues playback in your **Earbuds** if you are wearing them (`car_to_earbuds = true`), and entering a new vehicle within `auto_resume_secs` seconds (default `20`, `0` = off) automatically resumes **YT MUSIC** right where you left off (holding the stream paused on the exact beat for up to 90s instead of restarting tracks from `0:00`), while always respecting manual station switches or turning the radio off.
@@ -32,7 +32,9 @@ Your personal **YouTube Music** feeds as a native 3D radio station (**YT MUSIC**
 ## Requirements
 
 - **GTA VI 1.0.2.1** running via **VODKA**, **Larp**, or **ViceHook** (Windows or Linux/Proton)
-- **Python 3.10+**, **`ffmpeg`** on `PATH`, and `pip install -r daemon/requirements.txt` (`yt-dlp`, `Pillow`, plus `sounddevice` & `SpeechRecognition` for out-of-the-box Voice Search)
+- **`yt-dlp`** and **`ffmpeg`** on `PATH`
+- **Recommended — Native Rust Daemon (`daemon-rs/`)**: single ~7 MB native binary (`cargo build --release`), zero Python runtime required!
+- **Alternative — Python Daemon (`daemon/`)**: Python 3.10+ and `pip install -r daemon/requirements.txt` (`yt-dlp`, `Pillow`, plus `sounddevice` & `SpeechRecognition` for out-of-the-box Voice Search)
 
 ## Voice Search Setup (Speech-to-Text)
 
@@ -65,6 +67,7 @@ It is **100% optional** (`voice_search = false` in `yt_music_radio.toml` disable
 
 ## Building From Source
 
+### Game Mod (`.asi`)
 ```bash
 cd asi
 rustup target add x86_64-pc-windows-gnu
@@ -72,12 +75,20 @@ cargo build --release --target x86_64-pc-windows-gnu
 cp target/x86_64-pc-windows-gnu/release/yt_music_radio.dll ../yt_music_radio.asi
 ```
 
+### Native Rust Daemon (`daemon-rs/`, Recommended)
+```bash
+cd daemon-rs
+cargo build --release
+./target/release/gtavi-ytmusic-daemon --config ../yt_music_radio.toml
+```
+
 ## Architecture & Credits
 
 - `asi/src/radio.rs` — station injection into `g_RadioAudioEntity`, `audWavePlayer::GenerateFrame` vtable hook, `CText::Get`, wheel metadata + world-radio stream-key caves, `FN_ROW_SCAN` (`0x0246_2970`), and dance groove hooks.
 - `asi/src/cover.rs` — zero-detour Placed SRV (`0x04EC_C800`) 256×256 linear RGBA8 texture hot-swap on `audio_mix_vyb_01` with 4-slot low-40-bit UMA ring.
 - `asi/src/prompts.rs` — native `CPromptSystem` (`0x09E2_5800`) wheel prompts with `type_mask |= 1 << 18`.
-- `daemon/yt_music_daemon.py` — cross-platform Python bridge serving 48 kHz stereo PCM (`127.0.0.1:8793`) and HTTP `/meta`, `/art`, `/next`, `/prev`, `/feed`, `/shuffle`, `/pause` (`127.0.0.1:8794`).
+- `daemon-rs/` — native Rust loopback daemon (`gtavi-ytmusic-daemon`) with parallel feed/cover/5s-PCM RAM preloading serving 48 kHz stereo PCM (`127.0.0.1:8793`) and HTTP `/meta`, `/art`, `/next`, `/prev`, `/feed`, `/shuffle`, `/pause`, `/voice` (`127.0.0.1:8794`).
+- `daemon/yt_music_daemon.py` — cross-platform Python fallback daemon with identical protocol.
 
 Huge thanks to **[c4k3ss/GTA-VI-Spotify-Radio](https://github.com/c4k3ss/GTA-VI-Spotify-Radio)**, **[vantajem/GTA-VI-Spotify-Radio-Linux](https://github.com/vantajem/GTA-VI-Spotify-Radio-Linux)**, and **[fxceless/VISF](https://github.com/fxceless/VISF)** for pioneering GTA VI radio/prompt reverse engineering.
 

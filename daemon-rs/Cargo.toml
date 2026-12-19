@@ -1,0 +1,26 @@
+[package]
+name = "gtavi-ytmusic-daemon"
+version = "1.1.0"
+edition = "2024"
+description = "Lean Rust companion daemon for GTA VI YouTube Music Radio with full feed, art, URL, and PCM preloading"
+
+[[bin]]
+name = "gtavi-ytmusic-daemon"
+path = "src/main.rs"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
+rand = "0.9"
+regex = "1"
+rusqlite = { version = "0.35", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha1 = "0.10"
+toml = "0.8"
+ureq = { version = "2.12", features = ["json"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
