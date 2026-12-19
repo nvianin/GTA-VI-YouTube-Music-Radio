@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
 GTA VI Native Radio Station Daemon: YT MUSIC (Personal YouTube Music Feeds)
-Streams your real YouTube Music feeds (My Supermix, Listen Again, Discover Mix,
-Liked Music) via browser cookies + yt-dlp + ffmpeg as live 48 kHz stereo S16LE
+Streams your real YouTube Music feeds (My Supermix, Replay Mix, Listen Again,
+Liked Music) or public mixes via yt-dlp + ffmpeg as live 48 kHz stereo S16LE
 PCM into GTA VI's native 3D audio mixer (`yt_music_radio.asi`).
 
 Works identically on Windows and Linux / Steam Deck (GE-Proton / Wine / VODKA / Larp).
@@ -17,8 +17,10 @@ Ports (loopback only):
       POST /pause?on=1|0    -> freeze/resume stream on exact beat (Pause Menu / Map)
       POST /next            -> skip to next track (instant via RAM pre-buffer)
       POST /prev            -> previous track (instant via RAM pre-buffer)
-      POST /feed[?idx=N]    -> cycle feed (My Supermix / Listen Again / Discover Mix / Liked Music)
+      POST /feed[?idx=N]    -> cycle feed (My Supermix / Replay Mix / Listen Again / Liked Music)
       POST /shuffle         -> shuffle current feed queue
+      POST /voice?on=1|0    -> start/stop push-to-talk Voice Search
+      POST /search?q=...    -> search YouTube Music & start Song Radio
 """
 
 import array
@@ -54,7 +56,10 @@ except Exception:
 try:
     import tomllib
 except Exception:
-    tomllib = None
+    try:
+        import tomli as tomllib  # type: ignore
+    except Exception:
+        tomllib = None
 
 def _load_toml_config() -> tuple[dict, str]:
     """Read optional yt_music_radio.toml next to the script or its parent directory."""
@@ -162,6 +167,21 @@ BYTES_PER_FRAME = CHANNELS * 2
 CHUNK_BYTES = (SAMPLE_RATE * BYTES_PER_FRAME * 50) // 1000
 
 
+def _ytdlp_cmd() -> list[str]:
+    if shutil.which("yt-dlp"):
+        return ["yt-dlp"]
+    return [sys.executable, "-m", "yt_dlp"]
+
+
+def _win_subprocess_kwargs(low_prio: bool = False) -> dict:
+    if os.name != "nt":
+        return {}
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    if low_prio:
+        flags |= getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0x00004000)
+    return {"creationflags": flags}
+
+
 def _ytdlp_cookie_args() -> list[str]:
     if COOKIES_FILE:
         return ["--cookies", COOKIES_FILE]
@@ -195,16 +215,17 @@ _BUILTIN_FEEDS = [
     ("Listen Again", "ytm:listen_again"),
     ("Liked Music", "ytm:liked"),
 ]
+_PUBLIC_FALLBACK_FEEDS = [
+    ("Top Hits (Public)", "url:https://music.youtube.com/playlist?list=RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs"),
+    ("Global Top 100 (Public)", "url:https://music.youtube.com/playlist?list=PL4fGSI1pDJn6puJdseH2Rt9sMvt9E2M4i"),
+]
 # Custom playlists appear first if configured; if no cookies exist, fall back cleanly to public mixes
 if COOKIES_FILE or BROWSER:
     FEEDS = _CUSTOM_FEEDS + _BUILTIN_FEEDS
 elif _CUSTOM_FEEDS:
     FEEDS = _CUSTOM_FEEDS
 else:
-    FEEDS = [
-        ("Top Hits (Public)", "url:https://music.youtube.com/playlist?list=RDCLAK5uy_kmPRjHDECIcuVwnKsx2Ng7fyNgFKWNJFs"),
-        ("Global Top 100 (Public)", "url:https://music.youtube.com/playlist?list=PL4fGSI1pDJn6puJdseH2Rt9sMvt9E2M4i"),
-    ]
+    FEEDS = list(_PUBLIC_FALLBACK_FEEDS)
 
 
 def _read_ytm_cookies() -> dict[str, str]:
@@ -261,6 +282,16 @@ def _read_ytm_cookies() -> dict[str, str]:
                 os.remove(tmp)
             except Exception:
                 pass
+    elif BROWSER:
+        # 3. Chromium-family fallback via yt-dlp's cookie extractor (if installed & unlocked)
+        try:
+            from yt_dlp.cookies import extract_cookies_from_browser  # type: ignore
+            jar = extract_cookies_from_browser(BROWSER)
+            out = {c.name: c.value for c in jar if "youtube.com" in (c.domain or "")}
+            if out:
+                return out
+        except Exception:
+            pass
     return {}
 
 
@@ -353,9 +384,25 @@ def _ytm_extract_home_items(data: dict) -> tuple[str | None, list[tuple[str, str
     return replay_pl, listen_again
 
 
+_LOG_LOCK = threading.Lock()
+_LOG_FILE_PATH = os.path.join(_CFG_DIR, "yt_music_daemon.log")
+
+
 def log(msg: str):
     ts = time.strftime("%H:%M:%S")
-    print(f"[YT_MUSIC {ts}] {msg}", flush=True)
+    line = f"[YT_MUSIC {ts}] {msg}"
+    if sys.stdout is not None:
+        try:
+            print(line, flush=True)
+            return
+        except Exception:
+            pass
+    with _LOG_LOCK:
+        try:
+            with open(_LOG_FILE_PATH, "a", encoding="utf-8") as f:
+                f.write(line + "\n")
+        except Exception:
+            pass
 
 
 def clean_title_artist(raw_title: str, raw_artist: str):
@@ -505,8 +552,10 @@ def build_ffmpeg_cmd_with_skips(
 
     # Clean EBU R128 broadcast loudness normalization to -14 LUFS (exact match to GTA VI's vanilla radio stations!)
     norm_chain = "loudnorm=I=-14:TP=-1.5:LRA=11"
-    cmd: list[str] = [
-        "nice", "-n", "19",
+    cmd: list[str] = []
+    if os.name != "nt" and shutil.which("nice"):
+        cmd.extend(["nice", "-n", "19"])
+    cmd.extend([
         "ffmpeg",
         "-hide_banner", "-loglevel", "error",
         "-probesize", "32768",
@@ -514,7 +563,7 @@ def build_ffmpeg_cmd_with_skips(
         "-reconnect", "1",
         "-reconnect_streamed", "1",
         "-reconnect_delay_max", "5",
-    ]
+    ])
     if seek_start > 0.0:
         cmd.extend(["-ss", f"{seek_start:.3f}"])
     cmd.extend(["-i", stream_url, "-vn"])
@@ -711,6 +760,7 @@ class PrebufferedStream:
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=CHUNK_BYTES * 2,
+            **_win_subprocess_kwargs(low_prio=True),
         )
         self._reader = threading.Thread(target=self._read_loop, daemon=True)
         self._reader.start()
@@ -812,6 +862,7 @@ class YtMusicRadio:
         self.track_idx = 0
         self.track_gen = 1
         self.nav_seq = 1
+        self.feed_req_seq = 0
         self.last_nav_dir = 1  # +1 = next/natural, -1 = prev (so broken tracks never bounce back!)
         self.tuned = False
         self.paused = False
@@ -883,9 +934,10 @@ class YtMusicRadio:
                     rad_url = f"https://music.youtube.com/watch?v={seed}&list=RDAMVM{seed}"
                     try:
                         r = subprocess.run(
-                            ["yt-dlp", *_ytdlp_cookie_args(), "--flat-playlist",
+                            [*_ytdlp_cmd(), *_ytdlp_cookie_args(), "--flat-playlist",
                              "--playlist-end", "25", "--dump-single-json", "--no-warnings", rad_url],
                             capture_output=True, text=True, timeout=25,
+                            **_win_subprocess_kwargs(),
                         )
                         if r.returncode == 0 and r.stdout.strip():
                             for e in (json.loads(r.stdout).get("entries") or []):
@@ -917,7 +969,7 @@ class YtMusicRadio:
 
         ck_args = _ytdlp_cookie_args()
         cmd = [
-            "yt-dlp",
+            *_ytdlp_cmd(),
             *ck_args,
             "--flat-playlist",
             "--playlist-end", "60",
@@ -925,10 +977,20 @@ class YtMusicRadio:
             "--no-warnings",
             url,
         ]
-        src_desc = f"cookies.txt" if COOKIES_FILE else (f"{BROWSER} cookies" if BROWSER else "public")
+        src_desc = "cookies.txt" if COOKIES_FILE else (f"{BROWSER} cookies" if BROWSER else "public")
         log(f"Fetching YouTube Music '{name}' ({src_desc})...")
         try:
-            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=30, **_win_subprocess_kwargs())
+            if r.returncode != 0 or not r.stdout.strip():
+                # If a public/custom URL failed because browser cookies couldn't be unlocked (e.g. Windows DPAPI),
+                # retry cookie-free automatically!
+                if kind.startswith("url:") and ck_args:
+                    r = subprocess.run(
+                        [*_ytdlp_cmd(), "--flat-playlist", "--playlist-end", "60",
+                         "--dump-single-json", "--no-warnings", url],
+                        capture_output=True, text=True, timeout=30,
+                        **_win_subprocess_kwargs(),
+                    )
             if r.returncode != 0 or not r.stdout.strip():
                 err = (r.stderr or "").strip().splitlines()[-1:]
                 log(f"Feed '{name}' failed: {err}")
@@ -958,22 +1020,76 @@ class YtMusicRadio:
             log(f"Feed '{name}' error: {ex}")
             return []
 
+    def _fetch_public_fallback(self) -> tuple[str, list[Track]]:
+        for pub_name, pub_kind in _PUBLIC_FALLBACK_FEEDS:
+            url = pub_kind[4:]
+            log(f"Authenticated feed unavailable -> falling back to '{pub_name}' (cookie-free)...")
+            try:
+                r = subprocess.run(
+                    [*_ytdlp_cmd(), "--flat-playlist", "--playlist-end", "60",
+                     "--dump-single-json", "--no-warnings", url],
+                    capture_output=True, text=True, timeout=30,
+                    **_win_subprocess_kwargs(),
+                )
+                if r.returncode != 0 or not r.stdout.strip():
+                    continue
+                entries = json.loads(r.stdout).get("entries") or []
+                tracks: list[Track] = []
+                seen = set()
+                for e in entries:
+                    if not isinstance(e, dict):
+                        continue
+                    vid = e.get("id") or ""
+                    if not vid or len(vid) != 11 or vid in seen:
+                        continue
+                    t = e.get("title") or ""
+                    if t in ("[Deleted video]", "[Private video]"):
+                        continue
+                    seen.add(vid)
+                    a = e.get("artist") or e.get("uploader") or e.get("channel") or ""
+                    tracks.append(Track(vid, t, a, float(e.get("duration") or 0.0)))
+                if tracks:
+                    log(f"Loaded fallback '{pub_name}': {len(tracks)} tracks")
+                    return pub_name, tracks
+            except Exception as ex:
+                log(f"Public fallback '{pub_name}' error: {ex}")
+        return "", []
+
     def load_feed(self, idx: int, auto_play: bool = True):
+        if not FEEDS:
+            return
         idx = idx % len(FEEDS)
+        my_req = 0
         if auto_play:
             with self.lock:
+                self.feed_req_seq += 1
+                my_req = self.feed_req_seq
                 self.custom_feed_label = None
                 self.loading_feed = True
                 self.feed_idx = idx
                 self.track_gen += 1
         tracks = self.fetch_feed_tracks(idx)
-        if not tracks and idx != 1:
-            # Fallback to Liked Music if Supermix/Mix returned empty
-            tracks = self.fetch_feed_tracks(1)
+        fallback_label: str | None = None
+        if not tracks and len(FEEDS) > 1:
+            # Try Liked Music (if present) or next feed before falling back to public mixes
+            liked_idx = next((i for i, f in enumerate(FEEDS) if f[1] == "ytm:liked"), (idx + 1) % len(FEEDS))
+            if liked_idx != idx:
+                tracks = self.fetch_feed_tracks(liked_idx)
+        if not tracks:
+            # If browser cookies failed (e.g. Windows Chrome/Edge DPAPI lock), fall back to public mixes
+            # instead of leaving the station silent!
+            pub_name, pub_tracks = self._fetch_public_fallback()
+            if pub_tracks:
+                tracks = pub_tracks
+                fallback_label = pub_name
         with self.lock:
+            if auto_play and my_req != self.feed_req_seq:
+                return
             if auto_play:
                 self.loading_feed = False
             if tracks:
+                if fallback_label:
+                    self.custom_feed_label = fallback_label
                 if auto_play:
                     self.queue = tracks
                     self.track_idx = 0
@@ -1024,25 +1140,26 @@ class YtMusicRadio:
         # On 403 retry (`force_cookies=True`), bypass stale cache and try fresh `android_vr`/`ios` + default
         # cookie-free BEFORE falling back to browser cookies!
         ck_args = _ytdlp_cookie_args()
+        ytd = _ytdlp_cmd()
         a_default = [
-            "yt-dlp", "-f", fmt, "--no-playlist", "--no-warnings",
+            *ytd, "-f", fmt, "--no-playlist", "--no-warnings",
             "--print", "%(artist,uploader,channel)s\t%(track,title)s\t%(url)s\t%(thumbnail)s", url,
         ]
         a_alt = [
-            "yt-dlp", "--extractor-args", "youtube:player_client=android_vr,ios,tv_embedded",
+            *ytd, "--extractor-args", "youtube:player_client=android_vr,ios,tv_embedded",
             "-f", fmt, "--no-playlist", "--no-warnings",
             "--print", "%(artist,uploader,channel)s\t%(track,title)s\t%(url)s\t%(thumbnail)s", url,
         ]
         attempts = [a_alt, a_default] if force_cookies else [a_default, a_alt]
         if ck_args:
             attempts.append(
-                ["yt-dlp", *ck_args, "--extractor-args", "youtube:player_client=tv_embedded,mweb,web",
+                [*ytd, *ck_args, "--extractor-args", "youtube:player_client=tv_embedded,mweb,web",
                  "-f", fmt, "--no-playlist", "--no-warnings",
                  "--print", "%(artist,uploader,channel)s\t%(track,title)s\t%(url)s\t%(thumbnail)s", url]
             )
         for cmd in attempts:
             try:
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=22)
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=22, **_win_subprocess_kwargs())
                 if r.returncode != 0 or not r.stdout.strip():
                     continue
                 line = r.stdout.strip().splitlines()[-1]
@@ -1069,6 +1186,8 @@ class YtMusicRadio:
         return None
 
     def get_sponsorblock(self, video_id: str) -> tuple[list[tuple[float, float]], float]:
+        if not ENABLE_SPONSORBLOCK:
+            return [], 0.0
         with self.lock:
             cached = self.sb_cache.get(video_id)
         if cached is not None:
@@ -1096,6 +1215,8 @@ class YtMusicRadio:
         return pb
 
     def _ensure_art_for(self, track: Track):
+        if not ENABLE_ALBUM_ART:
+            return
         vid = track.video_id
         if not vid:
             return
@@ -1116,7 +1237,7 @@ class YtMusicRadio:
                 self.art_pending.discard(vid)
 
     def _ensure_art_async(self, track: Track | None):
-        if track is None or not track.video_id:
+        if not ENABLE_ALBUM_ART or track is None or not track.video_id:
             return
         with self.art_lock:
             if track.video_id in self.art_cache or track.video_id in self.art_pending:
@@ -1124,6 +1245,8 @@ class YtMusicRadio:
         threading.Thread(target=self._ensure_art_for, args=(track,), daemon=True).start()
 
     def current_art(self) -> tuple[str, bytes] | None:
+        if not ENABLE_ALBUM_ART:
+            return None
         tr = self.current_track()
         if tr is None:
             return None
@@ -1430,10 +1553,18 @@ class YtMusicRadio:
                     stop_ev = threading.Event()
                     def _sd_rec(out_path: str, ev: threading.Event):
                         chunks: list[bytes] = []
+                        rec_sr = 16000
                         try:
-                            with sd.RawInputStream(samplerate=16000, channels=1, dtype="int16") as st:
+                            try:
+                                st_ctx = sd.RawInputStream(samplerate=16000, channels=1, dtype="int16")
+                            except Exception:
+                                dev = sd.query_devices(kind="input")
+                                rec_sr = int(dev.get("default_samplerate") or 44100)
+                                st_ctx = sd.RawInputStream(samplerate=rec_sr, channels=1, dtype="int16")
+                            with st_ctx as st:
+                                frame_chunk = max(256, rec_sr // 20)
                                 while not ev.is_set() and not self.stop_flag:
-                                    data, _ = st.read(800)
+                                    data, _ = st.read(frame_chunk)
                                     chunks.append(bytes(data))
                         except Exception as ex:
                             log(f"sounddevice mic error: {ex}")
@@ -1441,7 +1572,7 @@ class YtMusicRadio:
                             with wave.open(out_path, "wb") as wf:
                                 wf.setnchannels(1)
                                 wf.setsampwidth(2)
-                                wf.setframerate(16000)
+                                wf.setframerate(rec_sr)
                                 wf.writeframes(b"".join(chunks))
                         except Exception:
                             pass
@@ -1603,11 +1734,23 @@ class YtMusicRadio:
             try:
                 if "/transcriptions" in STT_URL or "/inference" in STT_URL:
                     boundary = "----ytmvoice7f3a"
+                    extra_fields = b""
+                    if "/transcriptions" in STT_URL:
+                        extra_fields = (
+                            f"--{boundary}\r\n"
+                            f'Content-Disposition: form-data; name="model"\r\n\r\n'
+                            f"whisper-1\r\n"
+                        ).encode("utf-8")
                     body = (
-                        f"--{boundary}\r\n"
-                        f'Content-Disposition: form-data; name="file"; filename="voice.wav"\r\n'
-                        f"Content-Type: audio/wav\r\n\r\n"
-                    ).encode("utf-8") + wav_bytes + f"\r\n--{boundary}--\r\n".encode("utf-8")
+                        extra_fields
+                        + (
+                            f"--{boundary}\r\n"
+                            f'Content-Disposition: form-data; name="file"; filename="voice.wav"\r\n'
+                            f"Content-Type: audio/wav\r\n\r\n"
+                        ).encode("utf-8")
+                        + wav_bytes
+                        + f"\r\n--{boundary}--\r\n".encode("utf-8")
+                    )
                     hdrs = {"Content-Type": f"multipart/form-data; boundary={boundary}"}
                 else:
                     body = wav_bytes
@@ -1628,7 +1771,8 @@ class YtMusicRadio:
                 tried_any = True
                 if self._fw_model is None:
                     self._fw_model = WhisperModel("tiny", device="cpu", compute_type="int8")
-                segs, _ = self._fw_model.transcribe(io.BytesIO(wav_bytes), language=STT_LANG or None)
+                fw_lang = STT_LANG.split("-")[0].split("_")[0].lower() if STT_LANG else None
+                segs, _ = self._fw_model.transcribe(io.BytesIO(wav_bytes), language=fw_lang or None)
                 txt = " ".join(s.text.strip() for s in segs).strip()
                 if txt:
                     return txt, True
@@ -1709,6 +1853,8 @@ class YtMusicRadio:
                         if len(cols) >= 2:
                             runs = cols[1].get("musicResponsiveListItemFlexColumnRenderer", {}).get("text", {}).get("runs") or []
                             parts = [x.get("text", "").strip() for x in runs if x.get("text", "").strip() not in ("•", "&", ",", "")]
+                            if parts and parts[0].lower() in ("song", "video", "single", "ep", "album"):
+                                parts = parts[1:]
                             artist = parts[0] if parts else ""
                         if vid and title:
                             hits.append((vid, title, artist))
@@ -1726,8 +1872,9 @@ class YtMusicRadio:
             log(f"YTM InnerTube search error: {ex}")
         try:
             r = subprocess.run(
-                ["yt-dlp", "--flat-playlist", "--dump-single-json", "--no-warnings", f"ytsearch1:{query}"],
+                [*_ytdlp_cmd(), "--flat-playlist", "--dump-single-json", "--no-warnings", f"ytsearch1:{query}"],
                 capture_output=True, text=True, timeout=15,
+                **_win_subprocess_kwargs(),
             )
             if r.returncode == 0 and r.stdout.strip():
                 entries = json.loads(r.stdout).get("entries") or []
@@ -1752,11 +1899,15 @@ class YtMusicRadio:
             self._set_voice_status("Nothing heard", "Hold Start & speak", ttl_s=2.2)
             return
         t0 = time.monotonic()
-        raw_text = self._transcribe_wav_bytes(wav_bytes)
+        raw_text, any_backend = self._transcribe_wav_bytes(wav_bytes)
+        if not any_backend:
+            log("VOICE STT: no backend installed (install SpeechRecognition or faster-whisper, or set stt_url)")
+            self._set_voice_status("Voice STT not set up", "See README (Voice Search)", ttl_s=3.5)
+            return
         query = self._clean_voice_query(raw_text)
         log(f"VOICE STT ({(time.monotonic() - t0)*1000:.0f}ms): {raw_text!r} -> query={query!r}")
         if not query or query.lower() in ("you", "thank you", "silence", "[blank_audio]"):
-            self._set_voice_status("STT unavailable / silence", "Check stt_backend in TOML", ttl_s=2.5)
+            self._set_voice_status("Didn't catch that", "Try holding Start again", ttl_s=2.2)
             return
         self.cmd_search(query)
 
@@ -1789,9 +1940,9 @@ class YtMusicRadio:
         def _append_song_radio(seed_vid: str, expected_seq: int):
             rad_url = f"https://music.youtube.com/watch?v={seed_vid}&list=RDAMVM{seed_vid}"
             try:
-                cmd = ["yt-dlp", *_ytdlp_cookie_args(), "--flat-playlist", "--playlist-end", "25",
+                cmd = [*_ytdlp_cmd(), *_ytdlp_cookie_args(), "--flat-playlist", "--playlist-end", "25",
                        "--dump-single-json", "--no-warnings", rad_url]
-                r = subprocess.run(cmd, capture_output=True, text=True, timeout=22)
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=22, **_win_subprocess_kwargs())
                 if r.returncode != 0 or not r.stdout.strip():
                     return
                 entries = json.loads(r.stdout).get("entries") or []
@@ -1917,7 +2068,7 @@ class YtMusicRadio:
                         # If a track died immediately (<1s audio) without being skipped, retry ONCE with cookies!
                         if chunks_sent < 20 and not tried_cookie_retry and not self.skip_event.is_set() and self.nav_seq == my_seq:
                             err_hint = stream.err_text or "0 bytes"
-                            log(f"Track failed early ({chunks_sent} chunks, {err_hint}) -> retrying with Firefox cookies: {track.title}")
+                            log(f"Track failed early ({chunks_sent} chunks, {err_hint}) -> retrying fresh stream URL: {track.title}")
                             stream.close()
                             tried_cookie_retry = True
                             track.stream_url = None
@@ -1926,7 +2077,11 @@ class YtMusicRadio:
                                 skips, sb_dur = self.get_sponsorblock(track.video_id)
                                 eff_dur = sb_dur if sb_dur > 0.0 else track.duration
                                 ff_cmd, sb_note = build_ffmpeg_cmd_with_skips(retry_url, skips, eff_dur)
-                                stream = PrebufferedStream(track.video_id, ff_cmd, sb_note)
+                                try:
+                                    stream = PrebufferedStream(track.video_id, ff_cmd, sb_note)
+                                except Exception as ex:
+                                    log(f"ffmpeg retry spawn error: {ex}")
+                                    break
                                 self.active_stream = stream
                                 next_tick = time.monotonic()
                                 continue
@@ -1967,7 +2122,7 @@ class YtMusicRadio:
                             # Track finished naturally -> advance forward (+1)!
                             self.last_nav_dir = 1
                             self._step_index_locked(1)
-                            if self.track_idx == 0 and self.feed_idx in (0, 2):
+                            if self.track_idx == 0 and FEEDS and FEEDS[self.feed_idx][1] in ("ytm:supermix", "ytm:listen_again"):
                                 threading.Thread(target=self.load_feed, args=(self.feed_idx, False), daemon=True).start()
                         self.track_gen += 1
                         self.nav_seq += 1
@@ -1993,7 +2148,7 @@ class YtMusicRadio:
             gen = self.track_gen
             pl = 1 if self.playing else 0
             art_hash = ""
-            if tr is not None and not self.loading_feed:
+            if ENABLE_ALBUM_ART and tr is not None and not self.loading_feed:
                 with self.art_lock:
                     art_item = self.art_cache.get(tr.video_id)
                 if art_item is not None:
@@ -2112,7 +2267,12 @@ class ControlHttpHandler(http.server.BaseHTTPRequestHandler):
             self._send(200, RADIO.meta_text().encode("utf-8"))
         elif parsed.path == "/feed":
             qs = urllib.parse.parse_qs(parsed.query)
-            idx = int(qs["idx"][0]) if "idx" in qs else None
+            idx = None
+            if "idx" in qs:
+                try:
+                    idx = int(qs["idx"][0])
+                except (ValueError, IndexError):
+                    idx = None
             RADIO.cmd_feed(idx)
             self._send(200, RADIO.meta_text().encode("utf-8"))
         elif parsed.path == "/shuffle":

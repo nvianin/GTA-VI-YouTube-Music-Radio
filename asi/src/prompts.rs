@@ -1,9 +1,10 @@
 //! Native GTA VI `CUiPrompt` Radio Wheel controls (`CPromptSystem 0x09E2_5800`).
 //!
-//! Displays native bottom-right controller prompts while holding the Radio Wheel (`D-Pad Left`):
-//!   - `B`  : Next Track
-//!   - `X`  : Previous Track
-//!   - `RS` : Switch Feed
+//! Displays native bottom-row horizontal controller prompts while holding the Radio Wheel (`D-Pad Left`):
+//!   - `B`     : Next Track
+//!   - `X`     : Prev Track
+//!   - `RT`    : Switch Feed
+//!   - `Start` : Voice Search (when enabled)
 //!
 //! Key discovery: setting `type_mask |= (1 << 18)` at `CUiPrompt + 0xC60` cleanly bypasses the
 //! modal/wheel rejection gate inside `CPromptSystem::CheckPromptRejection` (`0x1406FA320`),
@@ -11,9 +12,58 @@
 //! vanilla Radio On/Off and `LB`/`RB` untouched for wheel tabs.
 
 use std::ffi::CString;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
+use windows_sys::Win32::Foundation::HANDLE;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateMutexW(attrs: *const std::ffi::c_void, initial_owner: i32, name: *const u16) -> HANDLE;
+    fn ReleaseMutex(handle: HANDLE) -> i32;
+    fn WaitForSingleObject(handle: HANDLE, ms: u32) -> u32;
+}
+
 use crate::mem::{is_canon_ptr, is_readable, log_line};
+
+static SHARED_PROMPT_MUTEX: AtomicUsize = AtomicUsize::new(0);
+
+/// Cross-DLL synchronization guard shared with `GTA-VI-Radio-Volume` so concurrent worker
+/// threads never race inside `CPromptSystem::Register` or `g_PromptGroupMgr` orientation calls.
+struct SharedPromptGuard(HANDLE);
+
+impl SharedPromptGuard {
+    fn lock() -> Self {
+        let mut raw = SHARED_PROMPT_MUTEX.load(Ordering::Acquire);
+        if raw == 0 {
+            let name: Vec<u16> = "Local\\GTAVI_UiPrompt_Sync\0".encode_utf16().collect();
+            let h = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+            if !h.is_null() {
+                let h_usize = h as usize;
+                match SHARED_PROMPT_MUTEX.compare_exchange(0, h_usize, Ordering::AcqRel, Ordering::Acquire) {
+                    Ok(_) => raw = h_usize,
+                    Err(prev) => {
+                        unsafe { windows_sys::Win32::Foundation::CloseHandle(h) };
+                        raw = prev;
+                    }
+                }
+            }
+        }
+        let h = raw as HANDLE;
+        if !h.is_null() {
+            let _ = unsafe { WaitForSingleObject(h, 200) };
+        }
+        Self(h)
+    }
+}
+
+impl Drop for SharedPromptGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { ReleaseMutex(self.0) };
+        }
+    }
+}
 
 const RVA_PROMPT_SYSTEM_PTR: usize = 0x09E2_5800;
 const RVA_PROMPT_GROUP_MGR_PTR: usize = 0x078A_EEE0;
@@ -280,8 +330,8 @@ unsafe fn create_wheel_prompt(
     prompt
 }
 
-/// Shows or hides the 4 native Radio Wheel prompts (`Next`, `Prev`, `Feed`, `Voice Search`).
-pub unsafe fn sync_wheel_prompts(base: usize, show: bool, voice_listening: bool) {
+/// Shows or hides the native Radio Wheel prompts (`Next`, `Prev`, `Feed`, and optional `Voice Search`).
+pub unsafe fn sync_wheel_prompts(base: usize, show: bool, voice_enabled: bool, voice_listening: bool) {
     let Ok(mut st) = STATE.try_lock() else { return };
     if !st.init_attempted {
         if !is_readable(base + RVA_PROMPT_SYSTEM_PTR, 8) {
@@ -301,23 +351,32 @@ pub unsafe fn sync_wheel_prompts(base: usize, show: bool, voice_listening: bool)
         }
         st.orient_ok = check_bytes(base + RVA_PROMPT_REG_ORIENTATION, ENTRY_PROMPT_REG_ORIENTATION)
             && check_bytes(base + RVA_PROMPT_UNREG_ORIENTATION, ENTRY_PROMPT_UNREG_ORIENTATION);
+        let _guard = SharedPromptGuard::lock();
         st.slots[0].ptr = unsafe { create_wheel_prompt(base, sys, 10, PROMPT_ID_NEXT, CTRL_B, "Next Track") };
         st.slots[1].ptr = unsafe { create_wheel_prompt(base, sys, 11, PROMPT_ID_PREV, CTRL_X, "Prev Track") };
         st.slots[2].ptr = unsafe { create_wheel_prompt(base, sys, 12, PROMPT_ID_FEED, CTRL_RT, "Switch Feed") };
-        st.slots[3].ptr = unsafe { create_wheel_prompt(base, sys, 13, PROMPT_ID_VOICE, CTRL_START, "Voice Search") };
+        if voice_enabled {
+            st.slots[3].ptr = unsafe { create_wheel_prompt(base, sys, 13, PROMPT_ID_VOICE, CTRL_START, "Voice Search") };
+        }
         st.ok = st.slots[..3].iter().all(|s| is_canon_ptr(s.ptr));
-        log_line(&format!("[prompts] Native Radio Wheel CUiPrompts ready={} horiz={}", st.ok, st.orient_ok));
+        log_line(&format!("[prompts] Native Radio Wheel CUiPrompts ready={} horiz={} voice={}", st.ok, st.orient_ok, voice_enabled));
     }
     if !st.ok {
         return;
     }
-    if st.voice_lbl_listening != voice_listening && is_canon_ptr(st.slots[3].ptr) {
-        st.voice_lbl_listening = voice_listening;
-        unsafe { set_text(base, st.slots[3].ptr, if voice_listening { "Listening..." } else { "Voice Search" }) };
+    let eff_voice_listening = voice_enabled && voice_listening;
+    if voice_enabled && st.voice_lbl_listening != eff_voice_listening && is_canon_ptr(st.slots[3].ptr) {
+        st.voice_lbl_listening = eff_voice_listening;
+        unsafe { set_text(base, st.slots[3].ptr, if eff_voice_listening { "Listening..." } else { "Voice Search" }) };
     }
     let mut any_visible = false;
+    let mut orient_need = false;
     for (i, slot) in st.slots.iter_mut().enumerate() {
-        let want = if i == 3 { show || voice_listening } else { show };
+        let want = if i == 3 {
+            voice_enabled && (show || eff_voice_listening)
+        } else {
+            show
+        };
         if want {
             any_visible = true;
         }
@@ -327,7 +386,31 @@ pub unsafe fn sync_wheel_prompts(base: usize, show: bool, voice_listening: bool)
                 set_enabled(base, slot.ptr, want);
             }
             slot.visible = want;
+            orient_need = true;
         }
     }
-    unsafe { set_horizontal_orientation(base, &mut st, any_visible) };
+    if orient_need || (any_visible != (st.horiz_handle != 0xFFFF_FFFF)) {
+        let _guard = SharedPromptGuard::lock();
+        unsafe { set_horizontal_orientation(base, &mut st, any_visible) };
+    }
+}
+
+pub unsafe fn hide_all(base: usize) {
+    let Ok(mut st) = STATE.try_lock() else { return };
+    if !st.ok {
+        return;
+    }
+    for slot in &mut st.slots {
+        if slot.visible && is_canon_ptr(slot.ptr) {
+            unsafe {
+                set_flag(base, slot.ptr, FLAG_VISIBLE, false);
+                set_enabled(base, slot.ptr, false);
+            }
+            slot.visible = false;
+        }
+    }
+    if st.horiz_handle != 0xFFFF_FFFF {
+        let _guard = SharedPromptGuard::lock();
+        unsafe { set_horizontal_orientation(base, &mut st, false) };
+    }
 }

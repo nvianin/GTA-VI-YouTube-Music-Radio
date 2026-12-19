@@ -10,6 +10,7 @@
 //! - Exact-beat Pause/Map freeze (`RVA_TIMER_PAUSE_COUNTS`)
 
 use std::cell::UnsafeCell;
+use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -112,6 +113,7 @@ static CFG_VOL_GAIN_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
 static CFG_DIALOGUE_COMP_BITS: AtomicU32 = AtomicU32::new(0x3FE3_A72D); // 10^((-6 - -11)/20) = 1.778x
 static CFG_CAR_TO_EARBUDS: AtomicBool = AtomicBool::new(true);
 static CFG_AUTO_RESUME_SECS: AtomicU32 = AtomicU32::new(20);
+static CFG_VOICE_SEARCH: AtomicBool = AtomicBool::new(true);
 static YT_EARBUDS_TUNED: AtomicBool = AtomicBool::new(false);
 static DIALOGUE_ACTIVE: AtomicBool = AtomicBool::new(false);
 static YT_DUCK_CUR: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
@@ -135,9 +137,28 @@ static YT_WP_INFLIGHT: AtomicU32 = AtomicU32::new(0);
 static YT_LAST_HIT_MS: AtomicU64 = AtomicU64::new(0);
 static YT_WORLD_WHEEL_OPEN_MS: AtomicU64 = AtomicU64::new(0);
 static YT_WAS_TUNED: AtomicBool = AtomicBool::new(false);
-static YT_PENDING_CMD: AtomicU32 = AtomicU32::new(0);
+static YT_CMD_QUEUE: Mutex<VecDeque<u32>> = Mutex::new(VecDeque::new());
 static YT_VOICE_LISTENING: AtomicBool = AtomicBool::new(false);
 static YT_LAST_ART_HASH: AtomicU64 = AtomicU64::new(0);
+
+fn push_cmd(cmd: u32) {
+    if let Ok(mut q) = YT_CMD_QUEUE.lock() {
+        if q.len() >= 16 {
+            let _ = q.pop_front();
+        }
+        q.push_back(cmd);
+    }
+}
+
+fn pop_cmd() -> Option<u32> {
+    YT_CMD_QUEUE.lock().ok()?.pop_front()
+}
+
+#[inline]
+fn rel32_checked(target: usize, next_ip: usize) -> Option<i32> {
+    let diff = (target as i128) - (next_ip as i128);
+    i32::try_from(diff).ok()
+}
 
 static YT_RING: [AtomicU32; RING_FRAMES * 2] = [const { AtomicU32::new(0) }; RING_FRAMES * 2];
 static YT_RING_W: AtomicU32 = AtomicU32::new(0);
@@ -435,7 +456,9 @@ unsafe fn install_ctext_hook(base: usize) -> bool {
         *((cave + 0x10) as *mut usize) = cb;
         let _ = FlushInstructionCache(GetCurrentProcess(), cave as *const c_void, 0x40);
     }
-    let rel = ((cave as i128) - ((site + 5) as i128)) as i32;
+    let Some(rel) = rel32_checked(cave, site + 5) else {
+        return false;
+    };
     let mut patch = [0xE8u8; 5];
     patch[1..5].copy_from_slice(&rel.to_le_bytes());
     unsafe { patch_bytes(base, RVA_CTEXT_E8_LOOKUP, &ORIG_CTEXT_E8, &patch) }
@@ -453,10 +476,11 @@ unsafe fn is_ours_tuned_for_wheel() -> bool {
     } else {
         0
     };
-    if !is_canon_ptr(g_radio) || !is_readable(g_radio + 0xF98, 8) {
+    if !is_canon_ptr(g_radio) || !is_readable(g_radio + 0xF60, 0x38) {
         return false;
     }
-    let cur = if unsafe { *((g_radio + 0xF90) as *const u8) } != 0 {
+    let cur_veh = unsafe { *((g_radio + 0xF90) as *const usize) };
+    let cur = if is_canon_ptr(cur_veh) {
         unsafe { *((g_radio + 0xF80) as *const usize) }
     } else {
         unsafe { *((g_radio + 0xF60) as *const usize) }
@@ -554,8 +578,11 @@ fn update_wheel_metadata(title: &str, artist: &str) {
         return;
     }
     let write_cstr = |dst: usize, s: &str| {
+        let mut n = s.len().min(190);
+        while n > 0 && !s.is_char_boundary(n) {
+            n -= 1;
+        }
         let b = s.as_bytes();
-        let n = b.len().min(190);
         unsafe {
             std::ptr::copy_nonoverlapping(b.as_ptr(), dst as *mut u8, n);
             std::ptr::write_bytes((dst + n) as *mut u8, 0, 192 - n);
@@ -604,10 +631,12 @@ unsafe fn install_detour_in_cave(
         std::ptr::write_unaligned((st + 2) as *mut i32, d_cb);
         let _ = FlushInstructionCache(GetCurrentProcess(), cave as *const c_void, 0x400);
     }
+    let Some(rel) = rel32_checked(st, site + 5) else {
+        return false;
+    };
     orig_out.store(tr, Ordering::SeqCst);
     let mut patch = vec![0x90u8; prologue.len()];
     patch[0] = 0xE9;
-    let rel = ((st as i128) - ((site + 5) as i128)) as i32;
     patch[1..5].copy_from_slice(&rel.to_le_bytes());
     unsafe { patch_bytes(base, rva, prologue, &patch) }
 }
@@ -711,7 +740,9 @@ unsafe fn install_row_scan_hook(base: usize) -> bool {
         std::ptr::write_unaligned((cave + 2) as *mut i32, 0x0A);
         let _ = FlushInstructionCache(GetCurrentProcess(), cave as *const c_void, 0x40);
     }
-    let rel = ((cave as i128) - ((site + 5) as i128)) as i32;
+    let Some(rel) = rel32_checked(cave, site + 5) else {
+        return false;
+    };
     let mut patch = [0xE9u8; 5];
     patch[1..5].copy_from_slice(&rel.to_le_bytes());
     let ok = unsafe { patch_bytes(base, RVA_FN_ROW_SCAN, &ROW_SCAN_ORIG_57[..5], &patch) };
@@ -818,10 +849,10 @@ unsafe fn install_dance_hooks(base: usize) -> usize {
     let mut patched = 0usize;
     for &rva in &DANCE_SITES {
         let s = base + rva;
-        let expect_rel = ((base + RVA_FN_DANCE_STREAM_FOR) as i128 - (s + 5) as i128) as i32;
+        let Some(expect_rel) = rel32_checked(base + RVA_FN_DANCE_STREAM_FOR, s + 5) else { continue };
+        let Some(new_rel) = rel32_checked(page + 0x620, s + 5) else { continue };
         let mut exp = [0xE8u8; 5];
         exp[1..5].copy_from_slice(&expect_rel.to_le_bytes());
-        let new_rel = ((page + 0x620) as i128 - (s + 5) as i128) as i32;
         let mut rep = [0xE8u8; 5];
         rep[1..5].copy_from_slice(&new_rel.to_le_bytes());
         if unsafe { patch_bytes(base, rva, &exp, &rep) } {
@@ -830,10 +861,10 @@ unsafe fn install_dance_hooks(base: usize) -> usize {
     }
     for &rva in &DANCE_DIRECT {
         let s = base + rva;
-        let expect_rel = ((base + RVA_FN_DANCE_STATION_STREAM) as i128 - (s + 5) as i128) as i32;
+        let Some(expect_rel) = rel32_checked(base + RVA_FN_DANCE_STATION_STREAM, s + 5) else { continue };
+        let Some(new_rel) = rel32_checked(page + 0x660, s + 5) else { continue };
         let mut exp = [0xE8u8; 5];
         exp[1..5].copy_from_slice(&expect_rel.to_le_bytes());
-        let new_rel = ((page + 0x660) as i128 - (s + 5) as i128) as i32;
         let mut rep = [0xE8u8; 5];
         rep[1..5].copy_from_slice(&new_rel.to_le_bytes());
         if unsafe { patch_bytes(base, rva, &exp, &rep) } {
@@ -863,6 +894,9 @@ unsafe fn get_earbuds_emitter(base: usize, g_radio: usize) -> usize {
     if is_canon_ptr(em) && is_readable(em, 0x408) { em } else { 0 }
 }
 
+#[repr(C, align(16))]
+struct AlignedRadioReq([u8; 0x40]);
+
 unsafe fn tune_emitter_to_station(base: usize, emitter: usize, station_ptr: usize) {
     if !is_canon_ptr(base) || !is_canon_ptr(emitter) || !is_canon_ptr(station_ptr) {
         return;
@@ -871,15 +905,16 @@ unsafe fn tune_emitter_to_station(base: usize, emitter: usize, station_ptr: usiz
         unsafe { std::mem::transmute(base + RVA_RADIO_REQ_INIT) };
     let apply_req: unsafe extern "C" fn(usize, *const u8) -> u8 =
         unsafe { std::mem::transmute(base + RVA_APPLY_RADIO_REQ) };
-    let mut req = [0u8; 0x40];
+    let mut req = AlignedRadioReq([0u8; 0x40]);
     unsafe {
-        req_init(req.as_mut_ptr());
-        *(req.as_mut_ptr().add(0x00) as *mut usize) = station_ptr;
-        *(req.as_mut_ptr().add(0x20) as *mut u32) = 1; // power ON
-        *(req.as_mut_ptr().add(0x24) as *mut u32) = 1; // enabled ON
-        *(req.as_mut_ptr().add(0x28) as *mut u32) = 4; // User priority
-        *req.as_mut_ptr().add(0x38) |= 0x40;           // immediate/force
-        let _ = apply_req(emitter, req.as_ptr());
+        let p = req.0.as_mut_ptr();
+        req_init(p);
+        *(p.add(0x00) as *mut usize) = station_ptr;
+        *(p.add(0x20) as *mut u32) = 1; // power ON
+        *(p.add(0x24) as *mut u32) = 1; // enabled ON
+        *(p.add(0x28) as *mut u32) = 4; // User priority
+        *p.add(0x38) |= 0x40;           // immediate/force
+        let _ = apply_req(emitter, p);
     }
 }
 
@@ -1063,7 +1098,9 @@ unsafe fn install_qol_hook(base: usize) -> bool {
         std::ptr::write_unaligned((cave + 2) as *mut i32, 0x0A);
         let _ = FlushInstructionCache(GetCurrentProcess(), cave as *const c_void, 0x40);
     }
-    let rel = ((cave as i128) - ((site + 5) as i128)) as i32;
+    let Some(rel) = rel32_checked(cave, site + 5) else {
+        return false;
+    };
     let mut patch = [0xE8u8; 5];
     patch[1..5].copy_from_slice(&rel.to_le_bytes());
     let ok = unsafe { patch_bytes(base, RVA_QOL_E8_SITE, &ORIG_QOL_E8, &patch) };
@@ -1279,8 +1316,7 @@ fn audio_worker() {
     let mut offline_shown = false;
 
     while !SHUTDOWN.load(Ordering::Acquire) {
-        let cmd = YT_PENDING_CMD.swap(0, Ordering::AcqRel);
-        if cmd != 0 {
+        while let Some(cmd) = pop_cmd() {
             let path = match cmd {
                 1 => "/next",
                 2 => "/prev",
@@ -1427,9 +1463,9 @@ fn try_auto_start_daemon(cfg: &Config) {
     };
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    for py in ["pythonw.exe", "python.exe", "py.exe"] {
+    for py in ["pyw.exe", "pythonw.exe", "python.exe", "py.exe"] {
         let mut cmd = std::process::Command::new(py);
-        if py == "py.exe" {
+        if py == "py.exe" || py == "pyw.exe" {
             cmd.arg("-3");
         }
         cmd.arg(&script)
@@ -1451,6 +1487,7 @@ pub fn run_main_loop(base: usize, cfg: Config) {
     CFG_DANCE_GROOVE.store(cfg.dance_groove, Ordering::Relaxed);
     CFG_CAR_TO_EARBUDS.store(cfg.car_to_earbuds, Ordering::Relaxed);
     CFG_AUTO_RESUME_SECS.store(cfg.auto_resume_secs, Ordering::Relaxed);
+    CFG_VOICE_SEARCH.store(cfg.voice_search, Ordering::Relaxed);
     let gain = 10.0f32.powf(cfg.volume_db / 20.0).clamp(0.1, 2.5);
     CFG_VOL_GAIN_BITS.store(gain.to_bits(), Ordering::Relaxed);
     let comp_db = (cfg.dialogue_dip_db.clamp(-18.0, 0.0) - (-11.0f32)).clamp(-12.0, 11.0);
@@ -1476,6 +1513,8 @@ pub fn run_main_loop(base: usize, cfg: Config) {
 
     let mut prev_hk_mask = 0u32;
     let mut wheel_open_first = false;
+    let mut prev_pad_wheel = false;
+    let mut rt_locked_until_release = false;
 
     while !SHUTDOWN.load(Ordering::Acquire) {
         let st = unsafe { ensure_station_injected(base) };
@@ -1503,12 +1542,22 @@ pub fn run_main_loop(base: usize, cfg: Config) {
             }
             let wheel_ui_open = is_hud_quick_select_open(base);
             let pad_wheel = wheel_ui_open && ((dpad_left && wheel_open_first) || world_wheel_yt);
+            // If player is already holding RT (driving throttle) when opening the Radio Wheel,
+            // require RT to be released and pressed fresh before firing Switch Feed.
+            if !rt_down {
+                rt_locked_until_release = false;
+            } else if pad_wheel && !prev_pad_wheel {
+                rt_locked_until_release = true;
+            }
+            prev_pad_wheel = pad_wheel;
 
+            let voice_enabled = CFG_VOICE_SEARCH.load(Ordering::Relaxed);
             if CFG_NATIVE_PROMPTS.load(Ordering::Relaxed) {
                 unsafe {
                     prompts::sync_wheel_prompts(
                         base,
                         active && pad_wheel,
+                        voice_enabled,
                         YT_VOICE_LISTENING.load(Ordering::Relaxed),
                     )
                 };
@@ -1525,7 +1574,7 @@ pub fn run_main_loop(base: usize, cfg: Config) {
                     || (pad_r3 && (pad & 0x0004) != 0)
                     || (ctrl && unsafe { GetAsyncKeyState(0x25) } < 0)
                     || (kbd_focused && unsafe { GetAsyncKeyState(0xB1) } < 0);
-                let k_feed = (pad_wheel && rt_down)
+                let k_feed = (pad_wheel && rt_down && !rt_locked_until_release)
                     || (pad_r3 && (pad & 0x0001) != 0)
                     || (ctrl && unsafe { GetAsyncKeyState(0x26) } < 0);
                 let k_shuf = (pad_r3 && (pad & 0x0002) != 0)
@@ -1537,35 +1586,40 @@ pub fn run_main_loop(base: usize, cfg: Config) {
                 let rising = mask & !prev_hk_mask;
                 prev_hk_mask = mask;
                 if (rising & 1) != 0 {
-                    YT_PENDING_CMD.store(1, Ordering::Release);
+                    push_cmd(1);
                 } else if (rising & 2) != 0 {
-                    YT_PENDING_CMD.store(2, Ordering::Release);
+                    push_cmd(2);
                 } else if (rising & 4) != 0 {
-                    YT_PENDING_CMD.store(3, Ordering::Release);
+                    push_cmd(3);
                 } else if (rising & 8) != 0 {
-                    YT_PENDING_CMD.store(4, Ordering::Release);
+                    push_cmd(4);
                 }
-                // Voice Search Push-to-Talk: Hold Start (0x0010) on Radio Wheel, or Ctrl+Space
-                let start_down = (pad & 0x0010) != 0;
-                let space_down = kbd_focused && unsafe { GetAsyncKeyState(0x20) } < 0;
-                let voice_was = YT_VOICE_LISTENING.load(Ordering::Acquire);
-                if !voice_was {
-                    if (pad_wheel && start_down) || (ctrl && space_down) {
-                        YT_VOICE_LISTENING.store(true, Ordering::Release);
-                        YT_PENDING_CMD.store(5, Ordering::Release);
+                if voice_enabled {
+                    // Voice Search Push-to-Talk: Hold Start (0x0010) on Radio Wheel, or Ctrl+Space
+                    let start_down = (pad & 0x0010) != 0;
+                    let space_down = kbd_focused && unsafe { GetAsyncKeyState(0x20) } < 0;
+                    let voice_was = YT_VOICE_LISTENING.load(Ordering::Acquire);
+                    if !voice_was {
+                        if (pad_wheel && start_down) || (ctrl && space_down) {
+                            YT_VOICE_LISTENING.store(true, Ordering::Release);
+                            push_cmd(5);
+                        }
+                    } else if !start_down && !space_down {
+                        YT_VOICE_LISTENING.store(false, Ordering::Release);
+                        push_cmd(6);
                     }
-                } else if !start_down && !space_down {
-                    YT_VOICE_LISTENING.store(false, Ordering::Release);
-                    YT_PENDING_CMD.store(6, Ordering::Release);
                 }
             } else {
                 prev_hk_mask = 0;
                 if YT_VOICE_LISTENING.swap(false, Ordering::AcqRel) {
-                    YT_PENDING_CMD.store(6, Ordering::Release);
+                    push_cmd(6);
                 }
             }
         }
         unsafe { Sleep(35) };
+    }
+    if CFG_NATIVE_PROMPTS.load(Ordering::Relaxed) {
+        unsafe { prompts::hide_all(base) };
     }
 }
 
@@ -1629,9 +1683,9 @@ fn is_hud_quick_select_open(base: usize) -> bool {
     unsafe { *((comp + 0x3A) as *const u8) == 2 && *((comp + 0x38) as *const u16) == 0 }
 }
 
-pub fn shutdown() {
+pub fn shutdown(is_process_exit: bool) {
     SHUTDOWN.store(true, Ordering::Release);
-    if YT_WP_INSTALLED.swap(false, Ordering::SeqCst) {
+    if !is_process_exit && YT_WP_INSTALLED.swap(false, Ordering::SeqCst) {
         let base = IMAGE_BASE.load(Ordering::Acquire);
         if is_canon_ptr(base) {
             let _ = unsafe { write_vtable_slot(base + RVA_VT_WAVE_PLAYER, base + RVA_FN_GENERATE_FRAME) };

@@ -1,6 +1,6 @@
 [package]
 name = "yt_music_radio"
-version = "1.0.0"
+version = "1.0.2"
 edition = "2021"
 description = "Native YouTube Music 3D radio station for GTA VI (1.0.2.1 under VODKA/Larp/ViceHook) with live album covers, native CUiPrompt wheel controls, and Windows + Linux/Proton support"
 license = "MIT"

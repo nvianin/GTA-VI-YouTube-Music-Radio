@@ -13,7 +13,10 @@ use windows_sys::Win32::Foundation::{CloseHandle, HMODULE, INVALID_HANDLE_VALUE}
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, Module32FirstW, Module32NextW, MODULEENTRY32W, TH32CS_SNAPMODULE,
 };
-use windows_sys::Win32::System::LibraryLoader::GetModuleFileNameW;
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleExW, GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+    GET_MODULE_HANDLE_EX_FLAG_PIN,
+};
 use windows_sys::Win32::System::Threading::{GetCurrentProcessId, Sleep};
 
 const DLL_PROCESS_ATTACH: u32 = 1;
@@ -73,6 +76,7 @@ pub struct Config {
     pub car_to_earbuds: bool,
     pub auto_resume_secs: u32,
     pub auto_start_daemon: bool,
+    pub voice_search: bool,
     pub mod_dir: PathBuf,
 }
 
@@ -89,6 +93,7 @@ impl Default for Config {
             car_to_earbuds: true,
             auto_resume_secs: 20,
             auto_start_daemon: true,
+            voice_search: true,
             mod_dir: PathBuf::from("."),
         }
     }
@@ -153,6 +158,7 @@ fn load_config(dir: &PathBuf) -> Config {
                 }
             }
             "auto_start_daemon" => cfg.auto_start_daemon = !matches!(v, "false" | "0" | "no" | "off"),
+            "voice_search" => cfg.voice_search = !matches!(v, "false" | "0" | "no" | "off"),
             _ => {}
         }
     }
@@ -160,16 +166,25 @@ fn load_config(dir: &PathBuf) -> Config {
 }
 
 #[no_mangle]
-pub unsafe extern "system" fn DllMain(hmod: HMODULE, reason: u32, _reserved: *mut c_void) -> i32 {
+pub unsafe extern "system" fn DllMain(hmod: HMODULE, reason: u32, reserved: *mut c_void) -> i32 {
     match reason {
         DLL_PROCESS_ATTACH => {
+            // Pin module so active hooks/caves can never be unmapped underneath live game threads.
+            let mut pinned: HMODULE = std::ptr::null_mut();
+            let _ = unsafe {
+                GetModuleHandleExW(
+                    GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                    hmod as *const u16,
+                    &mut pinned,
+                )
+            };
             let dir = module_dir(hmod);
             mem::init_log(dir.join("yt_music_radio.log"));
             let cfg = load_config(&dir);
             let _ = std::thread::Builder::new()
                 .name("yt_music_init".to_string())
                 .spawn(move || {
-                    mem::log_line("[init] GTA VI YouTube Music Radio v0.1.0 starting...");
+                    mem::log_line("[init] GTA VI YouTube Music Radio v1.0.2 starting...");
                     let mut base = 0usize;
                     for _ in 0..300 {
                         base = find_gtavi_image_base();
@@ -187,7 +202,7 @@ pub unsafe extern "system" fn DllMain(hmod: HMODULE, reason: u32, _reserved: *mu
                 });
         }
         DLL_PROCESS_DETACH => {
-            radio::shutdown();
+            radio::shutdown(!reserved.is_null());
         }
         _ => {}
     }
