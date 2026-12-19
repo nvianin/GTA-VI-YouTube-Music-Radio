@@ -185,7 +185,7 @@ pub unsafe extern "system" fn DllMain(hmod: HMODULE, reason: u32, reserved: *mut
             let _ = std::thread::Builder::new()
                 .name("yt_music_init".to_string())
                 .spawn(move || {
-                    mem::log_line("[init] GTA VI YouTube Music Radio v1.1.0 starting...");
+                    mem::log_line("[init] GTA VI YouTube Music Radio v1.1.1 starting...");
                     let mut base = 0usize;
                     for _ in 0..300 {
                         base = find_gtavi_image_base();

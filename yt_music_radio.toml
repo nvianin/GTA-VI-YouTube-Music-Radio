@@ -17,10 +17,10 @@ playlists = [
     # "Vice Cruise|https://music.youtube.com/playlist?list=PL...",
 ]
 
-# Auto-launch yt_music_daemon.py silently on Windows if the daemon is not already running
+# Auto-launch gtavi-ytmusic-daemon (or yt_music_daemon.py fallback) automatically on Windows & Linux/Proton
 auto_start_daemon = true
 
-# Loopback ports shared between yt_music_radio.asi and yt_music_daemon.py
+# Loopback ports shared between yt_music_radio.asi and gtavi-ytmusic-daemon
 pcm_port = 8793
 http_port = 8794
 
@@ -51,10 +51,11 @@ car_to_earbuds = true
 auto_resume_secs = 20
 
 # Voice Search (Hold D-Pad Left + Hold Start, or Ctrl+Space): speak a song name to play it + Song Radio!
+# Works out of the box with zero API key (built-in Google Web Speech v2), or point stt_url to a local STT server.
 voice_search = true
-# STT backend: "auto" (stt_url -> faster-whisper -> Google SpeechRecognition), "url", "faster-whisper", or "google"
+# STT backend (Python fallback only; Rust daemon uses stt_url if set, else built-in Google Web Speech v2)
 stt_backend = "auto"
 # Optional custom HTTP STT endpoint (e.g. local whisper.cpp /inference, OpenAI /v1/audio/transcriptions, or Parakeet /transcribe)
 stt_url = ""
-# Optional language hint ("en", "fr", ...); leave empty for auto-detect
+# Optional language hint ("en-US", "fr-FR", ...); defaults to "en-US" when empty
 stt_lang = ""

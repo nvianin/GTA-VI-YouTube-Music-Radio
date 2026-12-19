@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use crate::art::{ArtEntry, ArtManager};
 use crate::audio::{PopResult, PrebufferedStream, build_ffmpeg_args};
 use crate::config::{Config, FeedSpec, SAMPLE_RATE, log};
-use crate::voice::{VoiceSession, clean_voice_query, normalize_pcm_to_wav, transcribe_wav};
+use crate::voice::{
+    VoiceSession, clean_voice_query, normalize_pcm_to_wav, transcribe_google_web, transcribe_wav,
+};
 use crate::ytm::{
     Track, collect_cache_stats, fetch_feed_tracks, fetch_song_radio, fetch_sponsorblock,
     resolve_stream_url, ytm_fetch_home, ytm_search_song,
@@ -601,16 +603,16 @@ impl YtMusicRadio {
                 r.set_voice_status("Nothing heard", "Hold Start & speak", 2.2);
                 return;
             };
-            let Some(ref stt_url) = r.cfg.stt_url else {
-                log("VOICE PTT -> no stt_url configured (set stt_url in yt_music_radio.toml or GTAVI_YT_STT_URL)");
-                r.set_voice_status("Voice STT not set", "Configure stt_url in TOML", 3.0);
-                return;
-            };
             let t0 = Instant::now();
-            let raw_text = transcribe_wav(stt_url, &r.cfg.stt_lang, &wav_bytes);
+            let (backend_name, raw_text) = if let Some(ref stt_url) = r.cfg.stt_url {
+                ("custom-url", transcribe_wav(stt_url, &r.cfg.stt_lang, &wav_bytes))
+            } else {
+                ("google-web", transcribe_google_web(&r.cfg.stt_lang, &wav_bytes))
+            };
             let query = clean_voice_query(&raw_text);
             log(&format!(
-                "VOICE STT ({}ms, rms={:.0}, gain=x{:.1}): {:?} -> query={:?}",
+                "VOICE STT [{}] ({}ms, rms={:.0}, gain=x{:.1}): {:?} -> query={:?}",
+                backend_name,
                 t0.elapsed().as_millis(),
                 loudest,
                 gain,

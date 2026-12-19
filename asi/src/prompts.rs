@@ -72,6 +72,15 @@ const RVA_PROMPT_REG_ORIENTATION: usize = 0x022D_D400;
 const RVA_PROMPT_UNREG_ORIENTATION: usize = 0x022D_D4E0;
 const ENTRY_PROMPT_REG_ORIENTATION: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57];
 const ENTRY_PROMPT_UNREG_ORIENTATION: &[u8] = &[0x56, 0x0F, 0xB7, 0x41, 0x28, 0x48, 0x85, 0xC0, 0x74, 0x71];
+// RetainedUI (`fwuiSystemManager` -> `MV_ButtonPrompts` -> `SP_SpacerStack`) bottom-left anchor:
+// Anchors native prompts to `HALIGN_LEFT, leftMargin = 64.0` while the Radio Wheel is open in a vehicle
+// (minimap hides while the wheel is open), keeping prompts 100% clear of the bottom-right Vehicle Stats card!
+const RVA_GAME_UI_ROOT_PTR: usize = 0x0999_ABB0;
+const FWUI_SYS_MGR_DELTA: usize = 0x7058;
+const RVA_UI_INVALIDATE_LAYOUT: usize = 0x00CD_CEB0;
+const ENTRY_UI_INVALIDATE_LAYOUT: &[u8] = &[0x56, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xCE, 0x48, 0x8B, 0x49, 0x70];
+const HASH_SP_SPACER_STACK: u32 = 0xF26B_8A3A;
+const HASH_PAN_PROMPT_POS: u32 = 0x817F_94DE;
 const RVA_RAGE_ALLOC: usize = 0x04F9_7130;
 const RVA_UIPROMPT_PARAMS_CTOR: usize = 0x05A7_4910;
 const RVA_UIPROMPT_CTOR: usize = 0x0050_ADA0;
@@ -145,6 +154,9 @@ struct PromptsState {
     init_attempted: bool,
     ok: bool,
     orient_ok: bool,
+    layout_ok: bool,
+    anchored_left: bool,
+    cached_spacer: usize,
     horiz_handle: u32,
     voice_lbl_listening: bool,
     slots: [PromptSlot; 4],
@@ -154,6 +166,9 @@ static STATE: Mutex<PromptsState> = Mutex::new(PromptsState {
     init_attempted: false,
     ok: false,
     orient_ok: false,
+    layout_ok: false,
+    anchored_left: false,
+    cached_spacer: 0,
     horiz_handle: 0xFFFF_FFFF,
     voice_lbl_listening: false,
     slots: [
@@ -330,8 +345,103 @@ unsafe fn create_wheel_prompt(
     prompt
 }
 
+unsafe fn find_button_prompts_spacer(base: usize, st: &mut PromptsState) -> Option<usize> {
+    if is_canon_ptr(st.cached_spacer)
+        && is_readable(st.cached_spacer + 0x134, 4)
+        && unsafe { *((st.cached_spacer + 0x134) as *const u32) } == HASH_SP_SPACER_STACK
+    {
+        return Some(st.cached_spacer);
+    }
+    if !is_readable(base + RVA_GAME_UI_ROOT_PTR, 8) {
+        return None;
+    }
+    let root_off = unsafe { *((base + RVA_GAME_UI_ROOT_PTR) as *const usize) };
+    if !is_canon_ptr(root_off) {
+        return None;
+    }
+    let sys_mgr = root_off.wrapping_add(FWUI_SYS_MGR_DELTA);
+    if !is_readable(sys_mgr + 0x1C, 0x10) {
+        return None;
+    }
+    let total = unsafe { *((sys_mgr + 0x1C) as *const u32) } as usize;
+    let sys_arr = unsafe { *((sys_mgr + 0x20) as *const usize) };
+    if total == 0 || total > 128 || !is_canon_ptr(sys_arr) || !is_readable(sys_arr, total * 8) {
+        return None;
+    }
+    for i in 0..total {
+        let sys = unsafe { *((sys_arr + i * 8) as *const usize) };
+        if !is_canon_ptr(sys) || !is_readable(sys + 0x12E4, 0x20) {
+            continue;
+        }
+        let cnt = unsafe { *((sys + 0x12E4) as *const u32) } as usize;
+        let arr = unsafe { *((sys + 0x12E8) as *const usize) };
+        let flags = unsafe { *((sys + 0x12F8) as *const usize) };
+        if cnt == 0 || cnt > 65_536 || !is_canon_ptr(arr) || !is_readable(arr, cnt * 8) {
+            continue;
+        }
+        let flags_ok = is_canon_ptr(flags) && is_readable(flags, cnt);
+        for j in 0..cnt {
+            if flags_ok && (unsafe { *((flags + j) as *const u8) } & 4) != 0 {
+                continue;
+            }
+            let obj = unsafe { *((arr + j * 8) as *const usize) };
+            if !is_canon_ptr(obj) || !is_readable(obj, 0x140) {
+                continue;
+            }
+            if unsafe { *((obj + 0x134) as *const u32) } == HASH_SP_SPACER_STACK {
+                let par = unsafe { *((obj + 0x70) as *const usize) };
+                if is_canon_ptr(par)
+                    && is_readable(par + 0x134, 4)
+                    && unsafe { *((par + 0x134) as *const u32) } == HASH_PAN_PROMPT_POS
+                {
+                    st.cached_spacer = obj;
+                    return Some(obj);
+                }
+            }
+        }
+    }
+    None
+}
+
+unsafe fn set_prompt_strip_left(base: usize, st: &mut PromptsState, anchor_left: bool) {
+    if !st.layout_ok {
+        return;
+    }
+    let Some(spacer) = (unsafe { find_button_prompts_spacer(base, st) }) else {
+        return;
+    };
+    if !is_readable(spacer + 0x30, 0x38) {
+        return;
+    }
+    let target_ha: i32 = if anchor_left { 0 } else { 2 }; // HALIGN_LEFT vs HALIGN_RIGHT
+    let target_lm: f32 = if anchor_left { 64.0 } else { 0.0 };
+    let lm_ptr = (spacer + 0x30) as *mut f32;
+    let rm_ptr = (spacer + 0x38) as *mut f32;
+    let ha_ptr = (spacer + 0x60) as *mut i32;
+    let cur_lm = unsafe { *lm_ptr };
+    let cur_rm = unsafe { *rm_ptr };
+    let cur_ha = unsafe { *ha_ptr };
+    if cur_ha != target_ha || (cur_lm - target_lm).abs() > 0.5 || cur_rm.abs() > 0.5 {
+        unsafe {
+            *ha_ptr = target_ha;
+            *lm_ptr = target_lm;
+            *rm_ptr = 0.0;
+            let inv: unsafe extern "win64" fn(usize) =
+                std::mem::transmute(base + RVA_UI_INVALIDATE_LAYOUT);
+            inv(spacer);
+        }
+    }
+}
+
 /// Shows or hides the native Radio Wheel prompts (`Next`, `Prev`, `Feed`, and optional `Voice Search`).
-pub unsafe fn sync_wheel_prompts(base: usize, show: bool, voice_enabled: bool, voice_listening: bool) {
+pub unsafe fn sync_wheel_prompts(
+    base: usize,
+    show: bool,
+    voice_enabled: bool,
+    voice_listening: bool,
+    wheel_ui_open: bool,
+    in_vehicle: bool,
+) {
     let Ok(mut st) = STATE.try_lock() else { return };
     if !st.init_attempted {
         if !is_readable(base + RVA_PROMPT_SYSTEM_PTR, 8) {
@@ -351,6 +461,7 @@ pub unsafe fn sync_wheel_prompts(base: usize, show: bool, voice_enabled: bool, v
         }
         st.orient_ok = check_bytes(base + RVA_PROMPT_REG_ORIENTATION, ENTRY_PROMPT_REG_ORIENTATION)
             && check_bytes(base + RVA_PROMPT_UNREG_ORIENTATION, ENTRY_PROMPT_UNREG_ORIENTATION);
+        st.layout_ok = check_bytes(base + RVA_UI_INVALIDATE_LAYOUT, ENTRY_UI_INVALIDATE_LAYOUT);
         let _guard = SharedPromptGuard::lock();
         st.slots[0].ptr = unsafe { create_wheel_prompt(base, sys, 10, PROMPT_ID_NEXT, CTRL_B, "Next Track") };
         st.slots[1].ptr = unsafe { create_wheel_prompt(base, sys, 11, PROMPT_ID_PREV, CTRL_X, "Prev Track") };
@@ -359,7 +470,10 @@ pub unsafe fn sync_wheel_prompts(base: usize, show: bool, voice_enabled: bool, v
             st.slots[3].ptr = unsafe { create_wheel_prompt(base, sys, 13, PROMPT_ID_VOICE, CTRL_START, "Voice Search") };
         }
         st.ok = st.slots[..3].iter().all(|s| is_canon_ptr(s.ptr));
-        log_line(&format!("[prompts] Native Radio Wheel CUiPrompts ready={} horiz={} voice={}", st.ok, st.orient_ok, voice_enabled));
+        log_line(&format!(
+            "[prompts] Native Radio Wheel CUiPrompts ready={} horiz={} layout={} voice={}",
+            st.ok, st.orient_ok, st.layout_ok, voice_enabled
+        ));
     }
     if !st.ok {
         return;
@@ -393,6 +507,16 @@ pub unsafe fn sync_wheel_prompts(base: usize, show: bool, voice_enabled: bool, v
         let _guard = SharedPromptGuard::lock();
         unsafe { set_horizontal_orientation(base, &mut st, any_visible) };
     }
+    let want_left = any_visible && in_vehicle;
+    if want_left && !st.anchored_left {
+        let _guard = SharedPromptGuard::lock();
+        unsafe { set_prompt_strip_left(base, &mut st, true) };
+        st.anchored_left = true;
+    } else if !wheel_ui_open && st.anchored_left {
+        let _guard = SharedPromptGuard::lock();
+        unsafe { set_prompt_strip_left(base, &mut st, false) };
+        st.anchored_left = false;
+    }
 }
 
 pub unsafe fn hide_all(base: usize) {
@@ -408,6 +532,11 @@ pub unsafe fn hide_all(base: usize) {
             }
             slot.visible = false;
         }
+    }
+    if st.anchored_left {
+        let _guard = SharedPromptGuard::lock();
+        unsafe { set_prompt_strip_left(base, &mut st, false) };
+        st.anchored_left = false;
     }
     if st.horiz_handle != 0xFFFF_FFFF {
         let _guard = SharedPromptGuard::lock();

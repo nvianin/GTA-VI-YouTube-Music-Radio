@@ -1518,7 +1518,10 @@ pub fn run_main_loop(base: usize, cfg: Config) {
             }
             prev_pad_wheel = pad_wheel;
 
+            const RVA_G_PLAYER_VEHICLE: usize = 0x0AB7_60C8;
             let voice_enabled = CFG_VOICE_SEARCH.load(Ordering::Relaxed);
+            let in_vehicle = is_readable(base + RVA_G_PLAYER_VEHICLE, 8)
+                && is_canon_ptr(unsafe { *((base + RVA_G_PLAYER_VEHICLE) as *const usize) });
             if CFG_NATIVE_PROMPTS.load(Ordering::Relaxed) {
                 unsafe {
                     prompts::sync_wheel_prompts(
@@ -1526,6 +1529,8 @@ pub fn run_main_loop(base: usize, cfg: Config) {
                         active && pad_wheel,
                         voice_enabled,
                         YT_VOICE_LISTENING.load(Ordering::Relaxed),
+                        wheel_ui_open,
+                        in_vehicle,
                     )
                 };
             }

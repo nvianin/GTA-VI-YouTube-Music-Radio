@@ -26,7 +26,7 @@ fn main() {
     let stt_disp = cfg
         .stt_url
         .as_deref()
-        .unwrap_or("(disabled — set stt_url or GTAVI_YT_STT_URL)");
+        .unwrap_or("google-web (built-in zero-key default)");
     let cfg_disp = cfg
         .config_path
         .as_ref()
