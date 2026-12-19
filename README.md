@@ -33,8 +33,8 @@ Your personal **YouTube Music** feeds as a native 3D radio station (**YT MUSIC**
 
 - **GTA VI 1.0.2.1** running via **VODKA**, **Larp**, or **ViceHook** (Windows or Linux/Proton)
 - **`yt-dlp`** and **`ffmpeg`** on `PATH`
-- **Recommended — Native Rust Daemon (`daemon-rs/`)**: single ~7 MB native binary (`cargo build --release`), zero Python runtime required!
-- **Alternative — Python Daemon (`daemon/`)**: Python 3.10+ and `pip install -r daemon/requirements.txt` (`yt-dlp`, `Pillow`, plus `sounddevice` & `SpeechRecognition` for out-of-the-box Voice Search)
+- **Zero Python Required (v1.1.0+)**: releases ship prebuilt native Rust daemons for both **Windows** (`gtavi-ytmusic-daemon.exe`) and **Linux/Steam Deck** (`gtavi-ytmusic-daemon`, statically linked musl ELF) — and `yt_music_radio.asi` **auto-starts the native daemon automatically** on both Windows and Linux/Proton!
+- **Optional Python Fallback (`daemon/`)**: Python 3.10+ and `pip install -r daemon/requirements.txt` if you prefer running `yt_music_daemon.py`.
 
 ## Voice Search Setup (Speech-to-Text)
 
@@ -55,13 +55,15 @@ It is **100% optional** (`voice_search = false` in `yt_music_radio.toml` disable
 
 ## Quick Start
 
-1. Copy `yt_music_radio.asi`, `yt_music_radio.toml`, and `daemon/yt_music_daemon.py` into your runtime's `mods/` folder (e.g. `Larp/mods/`).
+1. Download the latest release ZIP and copy **`yt_music_radio.asi`**, **`yt_music_radio.toml`**, and the native daemon for your OS into your runtime's `mods/` folder (e.g. `Larp/mods/`):
+   - **Windows**: `gtavi-ytmusic-daemon.exe`
+   - **Linux / Proton / Steam Deck**: `gtavi-ytmusic-daemon` (static musl binary — works on SteamOS, Arch/CachyOS, Ubuntu, Debian, Fedora)
 2. *(Optional)* Edit `yt_music_radio.toml` to add custom `playlists`, set `cookies_file = "cookies.txt"` (if Chrome/Edge locks cookies on Windows), or tweak `dialogue_dip_db`, `car_to_earbuds`, and `auto_resume_secs`.
-3. Start the loopback daemon (on Windows, `auto_start_daemon = true` spawns it automatically if `yt_music_daemon.py` is next to the `.asi`, or double-click `start_daemon.bat`; on Linux/Steam Deck run `./start_daemon.sh` or `python3 daemon/yt_music_daemon.py`):
-   ```bash
-   python3 daemon/yt_music_daemon.py
-   ```
-4. Launch GTA VI and tune to **YT MUSIC** on the Radio Wheel (in a car, on Earbuds, or on a world radio). If the daemon isn't running, the Radio Wheel displays `Daemon offline — Run yt_music_daemon.py`.
+3. **Just launch GTA VI!** With `auto_start_daemon = true` (default):
+   - On **Windows**, `yt_music_radio.asi` spawns `gtavi-ytmusic-daemon.exe` silently in the background (`CREATE_NO_WINDOW`).
+   - On **Linux / Proton**, `yt_music_radio.asi` detects Wine/Proton and launches the native Linux `gtavi-ytmusic-daemon` directly on the host via `start.exe /unix` (+ `steam-runtime-launch-client --host` when inside Steam Linux Runtime) — no wrapper script, no terminal, no Python required!
+   - *(Manual launch still works via `./start_daemon.sh` or `start_daemon.bat` if you set `auto_start_daemon = false`.)*
+4. Tune to **YT MUSIC** on the Radio Wheel (in a car, on Earbuds, or on a world radio). Logs are written next to the `.asi` (`yt_music_radio.log` and `gtavi_ytmusic_daemon.log`).
 
 > **Note on coexistence:** Because both this mod and `GTA-VI-Spotify-Radio` hook `FN_ROW_SCAN` (`0x0246_2970`) to render custom wheel icons, run only one of the two radio mods at a time.
 
@@ -84,6 +86,7 @@ cargo build --release
 
 ## Architecture & Credits
 
+- `asi/src/daemon_launch.rs` — automatic companion daemon bootstrap for both native Windows (`CREATE_NO_WINDOW`) and Linux/Proton (`start.exe /unix` + `steam-runtime-launch-client --host`, inspired by `vantajem`'s `linux_host.rs`).
 - `asi/src/radio.rs` — station injection into `g_RadioAudioEntity`, `audWavePlayer::GenerateFrame` vtable hook, `CText::Get`, wheel metadata + world-radio stream-key caves, `FN_ROW_SCAN` (`0x0246_2970`), and dance groove hooks.
 - `asi/src/cover.rs` — zero-detour Placed SRV (`0x04EC_C800`) 256×256 linear RGBA8 texture hot-swap on `audio_mix_vyb_01` with 4-slot low-40-bit UMA ring.
 - `asi/src/prompts.rs` — native `CPromptSystem` (`0x09E2_5800`) wheel prompts with `type_mask |= 1 << 18`.

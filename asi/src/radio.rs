@@ -1383,7 +1383,7 @@ fn audio_worker() {
                 Err(_) => {
                     if !offline_shown {
                         offline_shown = true;
-                        update_wheel_metadata("Daemon offline", "Run yt_music_daemon.py");
+                        update_wheel_metadata("Daemon offline", "Start gtavi-ytmusic-daemon");
                     }
                     std::thread::sleep(Duration::from_millis(500));
                     continue;
@@ -1445,39 +1445,6 @@ fn audio_worker() {
 // 6. MAIN LIFECYCLE & CONTROLLER / WHEEL PROMPT LOOP
 // =========================================================================
 
-fn try_auto_start_daemon(cfg: &Config) {
-    if !cfg.auto_start_daemon {
-        return;
-    }
-    // Skip if daemon is already listening on loopback
-    let http_addr: SocketAddr = ([127, 0, 0, 1], cfg.http_port).into();
-    if TcpStream::connect_timeout(&http_addr, Duration::from_millis(120)).is_ok() {
-        return;
-    }
-    let candidates = [
-        cfg.mod_dir.join("yt_music_daemon.py"),
-        cfg.mod_dir.join("daemon").join("yt_music_daemon.py"),
-    ];
-    let Some(script) = candidates.into_iter().find(|p| p.is_file()) else {
-        return;
-    };
-    use std::os::windows::process::CommandExt;
-    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    for py in ["pyw.exe", "pythonw.exe", "python.exe", "py.exe"] {
-        let mut cmd = std::process::Command::new(py);
-        if py == "py.exe" || py == "pyw.exe" {
-            cmd.arg("-3");
-        }
-        cmd.arg(&script)
-            .current_dir(&cfg.mod_dir)
-            .creation_flags(CREATE_NO_WINDOW);
-        if cmd.spawn().is_ok() {
-            log_line(&format!("[radio] Auto-started daemon via {py}: {}", script.display()));
-            return;
-        }
-    }
-}
-
 pub fn run_main_loop(base: usize, cfg: Config) {
     IMAGE_BASE.store(base, Ordering::SeqCst);
     CFG_PCM_PORT.store(cfg.pcm_port as u32, Ordering::Relaxed);
@@ -1494,7 +1461,7 @@ pub fn run_main_loop(base: usize, cfg: Config) {
     let comp_mult = 10.0f32.powf(comp_db / 20.0);
     CFG_DIALOGUE_COMP_BITS.store(comp_mult.to_bits(), Ordering::Relaxed);
 
-    try_auto_start_daemon(&cfg);
+    crate::daemon_launch::try_auto_start_daemon(&cfg);
 
     unsafe { crate::mem::tls_ready(base) };
 
