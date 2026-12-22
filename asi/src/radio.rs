@@ -22,7 +22,9 @@ use windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache;
 use windows_sys::Win32::System::Memory::{
     VirtualAlloc, MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentProcessId, Sleep};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentProcessId, GetCurrentThread, SetThreadPriority, Sleep,
+};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows_sys::Win32::UI::Input::XboxController::{XInputGetState, XINPUT_STATE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -95,7 +97,10 @@ const WP_SOUND_ID_OFF: usize = 0x34;
 const WP_CHANNELS_OFF: usize = 0x78;
 const WP_HEADROOM_OFF: usize = 0xEC;
 const MIXER_FRAMES: usize = 256;
-const RING_FRAMES: usize = 16384; // ~341ms @ 48kHz
+const RING_FRAMES: usize = 1 << 18; // 5.46s stereo f32 @ 48kHz (absorbs heavy shader/CPU hitches!)
+const RING_PREROLL: usize = 4_800;  // 100ms preroll (daemon bursts 500ms -> <15ms start, 500ms cushion!)
+const RING_HIGH: usize = 144_000;   // 3.0s max queue (never drops audio on brief shader freezes!)
+const RING_TRIM_TARGET: usize = 24_000; // 500ms steady-state cushion after overflow resync
 
 const META_NKEYS: u32 = 64;
 const META_TITLE_KEY_BASE: u32 = 0x62E1_B100;
@@ -110,7 +115,7 @@ static CFG_ALBUM_ART: AtomicBool = AtomicBool::new(true);
 static CFG_NATIVE_PROMPTS: AtomicBool = AtomicBool::new(true);
 static CFG_DANCE_GROOVE: AtomicBool = AtomicBool::new(true);
 static CFG_VOL_GAIN_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32
-static CFG_DIALOGUE_COMP_BITS: AtomicU32 = AtomicU32::new(0x3FE3_A72D); // 10^((-6 - -11)/20) = 1.778x
+static CFG_DIALOGUE_COMP_BITS: AtomicU32 = AtomicU32::new(0x3F80_0000); // 1.0f32 (never boost > 1.0x on non-ducked distant speech!)
 static CFG_CAR_TO_EARBUDS: AtomicBool = AtomicBool::new(true);
 static CFG_AUTO_RESUME_SECS: AtomicU32 = AtomicU32::new(20);
 static CFG_VOICE_SEARCH: AtomicBool = AtomicBool::new(true);
@@ -122,10 +127,13 @@ static QOL_PREV_VEH: AtomicUsize = AtomicUsize::new(0);
 static QOL_LAST_YT_VEH_MS: AtomicU64 = AtomicU64::new(0);
 static QOL_LAST_YT_EB_MS: AtomicU64 = AtomicU64::new(0);
 static QOL_VEH_OFF_SINCE_MS: AtomicU64 = AtomicU64::new(0);
+static QOL_EB_OFF_SINCE_MS: AtomicU64 = AtomicU64::new(0);
 static QOL_PREV_EB_YT: AtomicBool = AtomicBool::new(false);
+static QOL_PREV_EB_EQUIPPED: AtomicBool = AtomicBool::new(false);
 static QOL_PEND_EB_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static QOL_PEND_EB_NEXT_TRY_MS: AtomicU64 = AtomicU64::new(0);
 static QOL_PEND_EB_TRIES: AtomicU32 = AtomicU32::new(0);
+static QOL_PEND_EB_YT_HITS: AtomicU32 = AtomicU32::new(0);
 static QOL_PEND_VEH: AtomicUsize = AtomicUsize::new(0);
 static QOL_PEND_VEH_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 static QOL_PEND_VEH_NEXT_TRY_MS: AtomicU64 = AtomicU64::new(0);
@@ -164,6 +172,19 @@ static YT_RING: [AtomicU32; RING_FRAMES * 2] = [const { AtomicU32::new(0) }; RIN
 static YT_RING_W: AtomicU32 = AtomicU32::new(0);
 static YT_RING_R: AtomicU32 = AtomicU32::new(0);
 static YT_PRIMED: AtomicBool = AtomicBool::new(false);
+static YT_FLUSH_TO: AtomicU32 = AtomicU32::new(0);
+static YT_FLUSH_PENDING: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn request_ring_flush() {
+    let w = YT_RING_W.load(Ordering::Acquire);
+    YT_FLUSH_TO.store(w, Ordering::Release);
+    YT_FLUSH_PENDING.store(true, Ordering::Release);
+}
+static YT_CONNECTED: AtomicBool = AtomicBool::new(false);
+static YT_CONNECTED_AT_MS: AtomicU64 = AtomicU64::new(0);
+static YT_CTRL_TUNED_OFF: AtomicBool = AtomicBool::new(false);
+static YT_JUMP_REQ: AtomicBool = AtomicBool::new(false);
 static YT_CLOCK: AtomicU32 = AtomicU32::new(u32::MAX);
 static YT_READY: AtomicU32 = AtomicU32::new(u32::MAX);
 static YT_TICK_AT: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -213,19 +234,73 @@ fn is_game_focused() -> bool {
     }
 }
 
-fn read_xinput_state() -> (u16, bool) {
+fn read_iopad_state(base: usize) -> (u16, bool) {
+    const RVA_IOPAD_ARRAY: usize = 0x09AB_1CE0;
+    const IOPAD_STRIDE: usize = 0x04B0;
+    if !is_canon_ptr(base) || !is_readable(base + RVA_IOPAD_ARRAY, 4 * IOPAD_STRIDE) {
+        return (0, false);
+    }
     let mut mask = 0u16;
     let mut rt = false;
-    for idx in 0..4u32 {
-        let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
-        if unsafe { XInputGetState(idx, &mut st) } == 0 {
-            mask |= st.Gamepad.wButtons;
-            if st.Gamepad.bRightTrigger > 110 {
-                rt = true;
-            }
+    for i in 0..4usize {
+        let pad = base + RVA_IOPAD_ARRAY + i * IOPAD_STRIDE;
+        let conn = unsafe { *((pad + 0x28) as *const u8) };
+        if conn != 1 {
+            continue;
+        }
+        let bits = unsafe { *((pad + 0x4A8) as *const u32) };
+        if (bits & (1 << 2)) != 0 { mask |= 0x0100; }  // LB
+        if (bits & (1 << 3)) != 0 { mask |= 0x0200; }  // RB
+        if (bits & (1 << 4)) != 0 { mask |= 0x8000; }  // Y
+        if (bits & (1 << 5)) != 0 { mask |= 0x2000; }  // B
+        if (bits & (1 << 6)) != 0 { mask |= 0x1000; }  // A
+        if (bits & (1 << 7)) != 0 { mask |= 0x4000; }  // X
+        if (bits & (1 << 8)) != 0 { mask |= 0x0020; }  // Back / View
+        if (bits & (1 << 9)) != 0 { mask |= 0x0040; }  // L3
+        if (bits & (1 << 10)) != 0 { mask |= 0x0080; } // R3
+        if (bits & (1 << 11)) != 0 { mask |= 0x0010; } // Start / Menu
+        if (bits & (1 << 12)) != 0 { mask |= 0x0001; } // D-Pad Up
+        if (bits & (1 << 13)) != 0 { mask |= 0x0008; } // D-Pad Right
+        if (bits & (1 << 14)) != 0 { mask |= 0x0002; } // D-Pad Down
+        if (bits & (1 << 15)) != 0 { mask |= 0x0004; } // D-Pad Left
+        let rt_f = unsafe { *((pad + 0x4C) as *const f32) };
+        if rt_f.is_finite() && rt_f > 0.45 {
+            rt = true;
         }
     }
     (mask, rt)
+}
+
+fn read_xinput_state(base: usize) -> (u16, bool, bool) {
+    let mut phys_mask = 0u16;
+    let mut phys_rt = false;
+    for idx in 0..4u32 {
+        let mut st: XINPUT_STATE = unsafe { std::mem::zeroed() };
+        if unsafe { XInputGetState(idx, &mut st) } == 0 {
+            phys_mask |= st.Gamepad.wButtons;
+            if st.Gamepad.bRightTrigger > 110 {
+                phys_rt = true;
+            }
+        }
+    }
+    let phys_active = phys_mask != 0 || phys_rt;
+    let (io_mask, io_rt) = read_iopad_state(base);
+    (phys_mask | io_mask, phys_rt || io_rt, phys_active)
+}
+
+#[inline]
+fn vk_down(focused: bool, vk: i32) -> bool {
+    focused && unsafe { GetAsyncKeyState(vk) } < 0
+}
+
+#[inline]
+fn ctrl_down(focused: bool) -> bool {
+    vk_down(focused, 0x11) || vk_down(focused, 0xA2) || vk_down(focused, 0xA3)
+}
+
+#[inline]
+fn alt_down(focused: bool) -> bool {
+    vk_down(focused, 0x12) || vk_down(focused, 0xA4) || vk_down(focused, 0xA5)
 }
 
 // =========================================================================
@@ -233,15 +308,26 @@ fn read_xinput_state() -> (u16, bool) {
 // =========================================================================
 
 unsafe fn build_pcm_block(blk: &mut [f32; MIXER_FRAMES * 3]) {
-    let w = YT_RING_W.load(Ordering::Acquire);
     let mut r = YT_RING_R.load(Ordering::Relaxed);
+    if YT_FLUSH_PENDING.swap(false, Ordering::AcqRel) {
+        let flush_to = YT_FLUSH_TO.load(Ordering::Acquire);
+        if (flush_to.wrapping_sub(r) as i32) > 0 {
+            r = flush_to;
+        }
+        YT_PRIMED.store(false, Ordering::Relaxed);
+    }
+    let w = YT_RING_W.load(Ordering::Acquire);
     let mut avail = w.wrapping_sub(r) as usize;
     if avail > RING_FRAMES {
-        r = w.wrapping_sub(2048);
-        avail = 2048;
+        r = w;
+        avail = 0;
+        YT_PRIMED.store(false, Ordering::Relaxed);
+    } else if avail > RING_HIGH {
+        r = w.wrapping_sub(RING_TRIM_TARGET as u32);
+        avail = RING_TRIM_TARGET;
     }
     let mut primed = YT_PRIMED.load(Ordering::Relaxed);
-    if !primed && avail >= 1024 {
+    if !primed && avail >= RING_PREROLL {
         primed = true;
         YT_PRIMED.store(true, Ordering::Relaxed);
     } else if primed && avail < MIXER_FRAMES {
@@ -251,7 +337,7 @@ unsafe fn build_pcm_block(blk: &mut [f32; MIXER_FRAMES * 3]) {
     if primed && avail >= MIXER_FRAMES {
         let base_gain = f32::from_bits(CFG_VOL_GAIN_BITS.load(Ordering::Relaxed)).clamp(0.0, 2.5);
         let speech_mult = if DIALOGUE_ACTIVE.load(Ordering::Relaxed) {
-            f32::from_bits(CFG_DIALOGUE_COMP_BITS.load(Ordering::Relaxed)).clamp(0.25, 3.6)
+            f32::from_bits(CFG_DIALOGUE_COMP_BITS.load(Ordering::Relaxed)).clamp(0.25, 1.0)
         } else {
             1.0f32
         };
@@ -897,6 +983,27 @@ unsafe fn get_earbuds_emitter(base: usize, g_radio: usize) -> usize {
 #[repr(C, align(16))]
 struct AlignedRadioReq([u8; 0x40]);
 
+unsafe fn power_off_emitter(base: usize, emitter: usize) {
+    if !is_canon_ptr(base) || !is_canon_ptr(emitter) {
+        return;
+    }
+    let req_init: unsafe extern "C" fn(*mut u8) -> *mut u8 =
+        unsafe { std::mem::transmute(base + RVA_RADIO_REQ_INIT) };
+    let apply_req: unsafe extern "C" fn(usize, *const u8) -> u8 =
+        unsafe { std::mem::transmute(base + RVA_APPLY_RADIO_REQ) };
+    let mut req = AlignedRadioReq([0u8; 0x40]);
+    unsafe {
+        let p = req.0.as_mut_ptr();
+        req_init(p);
+        *(p.add(0x00) as *mut usize) = 0;
+        *(p.add(0x20) as *mut u32) = 0; // power OFF
+        *(p.add(0x24) as *mut u32) = 0; // enabled OFF
+        *(p.add(0x28) as *mut u32) = 4; // User priority
+        *p.add(0x38) |= 0x40;           // immediate/force
+        let _ = apply_req(emitter, p);
+    }
+}
+
 unsafe fn tune_emitter_to_station(base: usize, emitter: usize, station_ptr: usize) {
     if !is_canon_ptr(base) || !is_canon_ptr(emitter) || !is_canon_ptr(station_ptr) {
         return;
@@ -944,13 +1051,15 @@ unsafe extern "win64" fn hk_qol_update_personal_emitters(g_radio: usize) {
         unsafe { std::mem::transmute(base + RVA_IS_ANY_CONVERSATION_PLAYING) };
     DIALOGUE_ACTIVE.store(is_canon_ptr(cur_veh) && unsafe { is_conv_fn(0) } != 0, Ordering::Relaxed);
 
-    let (veh_emitter, veh_on, veh_is_yt) = if is_canon_ptr(cur_veh) {
+    let (mut veh_emitter, mut veh_on, mut veh_is_yt) = if is_canon_ptr(cur_veh) {
         let get_em: unsafe extern "C" fn(usize) -> usize =
             unsafe { std::mem::transmute(base + RVA_GET_VEH_RADIO_EMITTER) };
         let em = unsafe { get_em(cur_veh) };
-        if is_canon_ptr(em) && is_readable(em, 0x3F0) {
-            let bound = unsafe { *((em + 0x3E8) as *const usize) };
-            let on = bound == cur_veh && unsafe { *((em + 0x3D7) as *const u8) } != 0;
+        if is_canon_ptr(em)
+            && is_readable(em, 0x3F0)
+            && unsafe { *((em + 0x3E8) as *const usize) } == cur_veh
+        {
+            let on = unsafe { *((em + 0x3D7) as *const u8) } != 0;
             let st = unsafe { *((em + 0x1C0) as *const usize) };
             (em, on, on && st == yt_station)
         } else {
@@ -961,7 +1070,7 @@ unsafe extern "win64" fn hk_qol_update_personal_emitters(g_radio: usize) {
     };
 
     let eb_em = unsafe { get_earbuds_emitter(base, g_radio) };
-    let (eb_equipped, eb_ready, eb_is_yt) = if eb_em != 0 {
+    let (eb_equipped, eb_ready, mut eb_on, mut eb_is_yt) = if eb_em != 0 {
         let blk_equip = unsafe { *((eb_em + 0x3F4) as *const u32) };
         let blk_ped = unsafe { *((eb_em + 0x3F8) as *const u32) };
         let blk_glob = unsafe { *((eb_em + 0x400) as *const u32) };
@@ -969,62 +1078,107 @@ unsafe extern "win64" fn hk_qol_update_personal_emitters(g_radio: usize) {
         let st = unsafe { *((eb_em + 0x1C0) as *const usize) };
         let eq = blk_equip == 0xFFFF_FFFF;
         let rdy = eq && blk_ped == 0xFFFF_FFFF && blk_glob == 0xFFFF_FFFF;
-        (eq, rdy, on && st == yt_station)
+        (eq, rdy, on, on && st == yt_station)
     } else {
-        (false, false, false)
+        (false, false, false, false)
     };
-    YT_EARBUDS_TUNED.store(eb_is_yt, Ordering::Relaxed);
 
-    // 1. Track active YT MUSIC & respect manual tune-away / turn-off
-    if is_canon_ptr(cur_veh) {
-        if veh_is_yt {
-            QOL_LAST_YT_VEH_MS.store(now, Ordering::Relaxed);
-            QOL_VEH_OFF_SINCE_MS.store(0, Ordering::Relaxed);
-        } else if cur_veh == prev_veh && is_canon_ptr(veh_emitter) {
-            let pending_this = QOL_PEND_VEH.load(Ordering::Relaxed) == cur_veh
-                && now < QOL_PEND_VEH_UNTIL_MS.load(Ordering::Relaxed);
-            if !pending_this {
-                if veh_on {
-                    QOL_LAST_YT_VEH_MS.store(0, Ordering::Relaxed);
-                    QOL_VEH_OFF_SINCE_MS.store(0, Ordering::Relaxed);
+    // Self-heal: never leave unequipped Earbuds force-powered ON onto YT MUSIC
+    if eb_em != 0 && !eb_equipped && eb_is_yt {
+        unsafe { power_off_emitter(base, eb_em) };
+        eb_on = false;
+        eb_is_yt = false;
+        log_line(&format!("[radio] Powered OFF unequipped Earbuds emitter={eb_em:#x}"));
+    }
+
+    if YT_JUMP_REQ.swap(false, Ordering::AcqRel) {
+        let target_em = if is_canon_ptr(veh_emitter) {
+            veh_emitter
+        } else if is_canon_ptr(eb_em) && eb_equipped {
+            eb_em
+        } else {
+            0
+        };
+        let was_off = is_canon_ptr(target_em)
+            && is_readable(target_em + 0x3D7, 1)
+            && unsafe { *((target_em + 0x3D7) as *const u8) } == 0;
+        if was_off {
+            // Radio is currently OFF: `SetFocusImpl` moves the wheel cursor but does NOT power
+            // on a muted emitter, so explicitly power ON onto YT MUSIC first!
+            unsafe { tune_emitter_to_station(base, target_em, yt_station) };
+            log_line(&format!("[radio] Quick-tune powered ON off radio -> target={target_em:#x}"));
+        }
+        let jumped = unsafe { prompts::jump_radio_wheel_to_yt(base, YT_MUSIC_HASH, YT_MUSIC_ICON_KEY) };
+        if was_off || !jumped {
+            if is_canon_ptr(target_em) {
+                let still_off = is_readable(target_em + 0x3D7, 1)
+                    && unsafe { *((target_em + 0x3D7) as *const u8) } == 0;
+                let cur_st = if is_readable(target_em + 0x1C0, 8) {
+                    unsafe { *((target_em + 0x1C0) as *const usize) }
                 } else {
-                    let off_since = QOL_VEH_OFF_SINCE_MS.load(Ordering::Relaxed);
-                    if off_since == 0 {
-                        QOL_VEH_OFF_SINCE_MS.store(now, Ordering::Relaxed);
-                    } else if now.saturating_sub(off_since) >= 2_200 {
-                        QOL_LAST_YT_VEH_MS.store(0, Ordering::Relaxed);
-                    }
+                    0
+                };
+                if still_off || cur_st != yt_station {
+                    unsafe { tune_emitter_to_station(base, target_em, yt_station) };
+                }
+                if target_em == veh_emitter {
+                    veh_on = true;
+                    veh_is_yt = true;
+                } else if target_em == eb_em {
+                    eb_on = true;
+                    eb_is_yt = true;
                 }
             }
         }
-    } else {
+    }
+    let _ = &mut veh_emitter;
+    let prev_eb_eq = QOL_PREV_EB_EQUIPPED.swap(eb_equipped, Ordering::AcqRel);
+    YT_EARBUDS_TUNED.store(eb_is_yt, Ordering::Relaxed);
+
+    // 1. Record active YT MUSIC playback BEFORE evaluating transitions
+    if is_canon_ptr(cur_veh) && veh_is_yt {
+        QOL_LAST_YT_VEH_MS.store(now, Ordering::Relaxed);
         QOL_VEH_OFF_SINCE_MS.store(0, Ordering::Relaxed);
     }
-
-    let prev_eb_yt = QOL_PREV_EB_YT.swap(eb_is_yt, Ordering::AcqRel);
+    let _prev_eb_yt = QOL_PREV_EB_YT.swap(eb_is_yt, Ordering::AcqRel);
     if eb_is_yt {
         QOL_LAST_YT_EB_MS.store(now, Ordering::Relaxed);
-    } else if prev_eb_yt && !is_canon_ptr(cur_veh) && eb_ready {
-        QOL_LAST_YT_EB_MS.store(0, Ordering::Relaxed);
-        QOL_LAST_YT_VEH_MS.store(0, Ordering::Relaxed);
+        QOL_EB_OFF_SINCE_MS.store(0, Ordering::Relaxed);
     }
 
-    // 2. Car -> Earbuds handoff on exit
+    // 2. Detect transitions (BEFORE manual tune-away clears can wipe LAST_YT timestamps)
+    // 2a. Car -> Earbuds handoff on vehicle exit
     if is_canon_ptr(prev_veh) && !is_canon_ptr(cur_veh) {
         QOL_PEND_VEH.store(0, Ordering::Relaxed);
-        if CFG_CAR_TO_EARBUDS.load(Ordering::Relaxed) {
+        if CFG_CAR_TO_EARBUDS.load(Ordering::Relaxed) && !eb_is_yt {
             let last_v = QOL_LAST_YT_VEH_MS.load(Ordering::Relaxed);
-            if last_v != 0 && now.saturating_sub(last_v) <= 3_000 {
-                QOL_PEND_EB_UNTIL_MS.store(now + 3_500, Ordering::Relaxed);
+            if last_v != 0 && now.saturating_sub(last_v) <= 3_500 {
+                QOL_PEND_EB_UNTIL_MS.store(now + 4_500, Ordering::Relaxed);
                 QOL_PEND_EB_NEXT_TRY_MS.store(now, Ordering::Relaxed);
                 QOL_PEND_EB_TRIES.store(0, Ordering::Relaxed);
+                QOL_PEND_EB_YT_HITS.store(0, Ordering::Relaxed);
             }
         }
     }
 
-    // 3. Auto-resume on entering a vehicle within auto_resume_secs
+    // 2b. Delayed Earbuds equip on foot -> hand off recent YT MUSIC from car/earbuds
+    if !is_canon_ptr(cur_veh) && !prev_eb_eq && eb_equipped && CFG_CAR_TO_EARBUDS.load(Ordering::Relaxed) && !eb_is_yt {
+        let win_secs = (CFG_AUTO_RESUME_SECS.load(Ordering::Relaxed) as u64).max(120);
+        let last_yt = QOL_LAST_YT_VEH_MS
+            .load(Ordering::Relaxed)
+            .max(QOL_LAST_YT_EB_MS.load(Ordering::Relaxed));
+        if last_yt != 0 && now.saturating_sub(last_yt) <= win_secs * 1000 {
+            QOL_PEND_EB_UNTIL_MS.store(now + 4_500, Ordering::Relaxed);
+            QOL_PEND_EB_NEXT_TRY_MS.store(now, Ordering::Relaxed);
+            QOL_PEND_EB_TRIES.store(0, Ordering::Relaxed);
+            QOL_PEND_EB_YT_HITS.store(0, Ordering::Relaxed);
+        }
+    }
+
+    // 2c. Auto-resume on entering a vehicle within auto_resume_secs
     if is_canon_ptr(cur_veh) && cur_veh != prev_veh {
         QOL_PEND_EB_UNTIL_MS.store(0, Ordering::Relaxed);
+        QOL_PEND_EB_YT_HITS.store(0, Ordering::Relaxed);
         let win_secs = CFG_AUTO_RESUME_SECS.load(Ordering::Relaxed) as u64;
         if win_secs > 0 && !veh_is_yt {
             let last_yt = QOL_LAST_YT_VEH_MS
@@ -1032,30 +1186,87 @@ unsafe extern "win64" fn hk_qol_update_personal_emitters(g_radio: usize) {
                 .max(QOL_LAST_YT_EB_MS.load(Ordering::Relaxed));
             if last_yt != 0 && now.saturating_sub(last_yt) <= win_secs * 1000 {
                 QOL_PEND_VEH.store(cur_veh, Ordering::Relaxed);
-                QOL_PEND_VEH_UNTIL_MS.store(now + 4_500, Ordering::Relaxed);
-                QOL_PEND_VEH_NEXT_TRY_MS.store(now + 280, Ordering::Relaxed);
+                QOL_PEND_VEH_UNTIL_MS.store(now + 12_000, Ordering::Relaxed);
+                QOL_PEND_VEH_NEXT_TRY_MS.store(now + 250, Ordering::Relaxed);
                 QOL_PEND_VEH_TRIES.store(0, Ordering::Relaxed);
             }
+        }
+    }
+
+    // 3. Respect explicit manual tune-away / turn-off (only when no handoff is pending)
+    if is_canon_ptr(cur_veh) {
+        if !veh_is_yt && cur_veh == prev_veh && is_canon_ptr(veh_emitter) {
+            let pending_this = QOL_PEND_VEH.load(Ordering::Relaxed) == cur_veh
+                && now < QOL_PEND_VEH_UNTIL_MS.load(Ordering::Relaxed);
+            if !pending_this {
+                if veh_on {
+                    QOL_LAST_YT_VEH_MS.store(0, Ordering::Relaxed);
+                    QOL_LAST_YT_EB_MS.store(0, Ordering::Relaxed);
+                    QOL_VEH_OFF_SINCE_MS.store(0, Ordering::Relaxed);
+                } else {
+                    let off_since = QOL_VEH_OFF_SINCE_MS.load(Ordering::Relaxed);
+                    if off_since == 0 {
+                        QOL_VEH_OFF_SINCE_MS.store(now, Ordering::Relaxed);
+                    } else if now.saturating_sub(off_since) >= 2_200 {
+                        QOL_LAST_YT_VEH_MS.store(0, Ordering::Relaxed);
+                        QOL_LAST_YT_EB_MS.store(0, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
+        QOL_EB_OFF_SINCE_MS.store(0, Ordering::Relaxed);
+    } else {
+        QOL_VEH_OFF_SINCE_MS.store(0, Ordering::Relaxed);
+        let eb_pending = {
+            let u = QOL_PEND_EB_UNTIL_MS.load(Ordering::Relaxed);
+            u != 0 && now < u
+        };
+        if !eb_is_yt && !eb_pending && eb_equipped {
+            if eb_on {
+                QOL_LAST_YT_EB_MS.store(0, Ordering::Relaxed);
+                QOL_LAST_YT_VEH_MS.store(0, Ordering::Relaxed);
+                QOL_EB_OFF_SINCE_MS.store(0, Ordering::Relaxed);
+            } else if eb_ready && QOL_LAST_YT_EB_MS.load(Ordering::Relaxed) != 0 {
+                let off_since = QOL_EB_OFF_SINCE_MS.load(Ordering::Relaxed);
+                if off_since == 0 {
+                    QOL_EB_OFF_SINCE_MS.store(now, Ordering::Relaxed);
+                } else if now.saturating_sub(off_since) >= 4_500 {
+                    QOL_LAST_YT_EB_MS.store(0, Ordering::Relaxed);
+                    QOL_LAST_YT_VEH_MS.store(0, Ordering::Relaxed);
+                    QOL_EB_OFF_SINCE_MS.store(0, Ordering::Relaxed);
+                }
+            } else {
+                QOL_EB_OFF_SINCE_MS.store(0, Ordering::Relaxed);
+            }
+        } else if !eb_equipped {
+            QOL_EB_OFF_SINCE_MS.store(0, Ordering::Relaxed);
         }
     }
 
     // 4. Execute pending Car -> Earbuds handoff
     let eb_until = QOL_PEND_EB_UNTIL_MS.load(Ordering::Relaxed);
     if eb_until != 0 {
-        if is_canon_ptr(cur_veh) || now >= eb_until || eb_is_yt {
-            if eb_is_yt {
+        let eb_confirmed = if !is_canon_ptr(cur_veh) && eb_equipped && eb_is_yt {
+            let hits = QOL_PEND_EB_YT_HITS.fetch_add(1, Ordering::Relaxed) + 1;
+            hits >= 3
+        } else {
+            QOL_PEND_EB_YT_HITS.store(0, Ordering::Relaxed);
+            false
+        };
+        if is_canon_ptr(cur_veh) || now >= eb_until || eb_confirmed {
+            if eb_confirmed {
                 log_line("[radio] QoL Car -> Earbuds handoff active");
             }
             QOL_PEND_EB_UNTIL_MS.store(0, Ordering::Relaxed);
-        } else if eb_em != 0 && !eb_equipped {
-            QOL_PEND_EB_UNTIL_MS.store(0, Ordering::Relaxed);
-        } else if eb_ready && now >= QOL_PEND_EB_NEXT_TRY_MS.load(Ordering::Relaxed) {
+            QOL_PEND_EB_YT_HITS.store(0, Ordering::Relaxed);
+        } else if !eb_is_yt && eb_ready && now >= QOL_PEND_EB_NEXT_TRY_MS.load(Ordering::Relaxed) {
             let tries = QOL_PEND_EB_TRIES.fetch_add(1, Ordering::Relaxed);
-            if tries < 3 {
+            if tries < 6 {
                 unsafe { tune_emitter_to_station(base, eb_em, yt_station) };
-                QOL_PEND_EB_NEXT_TRY_MS.store(now + 350, Ordering::Relaxed);
+                QOL_PEND_EB_NEXT_TRY_MS.store(now + 300, Ordering::Relaxed);
             } else {
                 QOL_PEND_EB_UNTIL_MS.store(0, Ordering::Relaxed);
+                QOL_PEND_EB_YT_HITS.store(0, Ordering::Relaxed);
             }
         }
     }
@@ -1070,10 +1281,14 @@ unsafe extern "win64" fn hk_qol_update_personal_emitters(g_radio: usize) {
             }
             QOL_PEND_VEH.store(0, Ordering::Relaxed);
         } else if is_canon_ptr(veh_emitter) && now >= QOL_PEND_VEH_NEXT_TRY_MS.load(Ordering::Relaxed) {
-            let tries = QOL_PEND_VEH_TRIES.fetch_add(1, Ordering::Relaxed);
-            if tries < 3 {
+            let tries = if veh_on {
+                QOL_PEND_VEH_TRIES.fetch_add(1, Ordering::Relaxed)
+            } else {
+                QOL_PEND_VEH_TRIES.load(Ordering::Relaxed)
+            };
+            if tries < 8 {
                 unsafe { tune_emitter_to_station(base, veh_emitter, yt_station) };
-                QOL_PEND_VEH_NEXT_TRY_MS.store(now + 350, Ordering::Relaxed);
+                QOL_PEND_VEH_NEXT_TRY_MS.store(now + 400, Ordering::Relaxed);
             } else {
                 QOL_PEND_VEH.store(0, Ordering::Relaxed);
             }
@@ -1113,6 +1328,42 @@ unsafe fn install_qol_hook(base: usize) -> bool {
 // =========================================================================
 // 4. STATION INJECTION INTO `g_RadioAudioEntity`
 // =========================================================================
+
+/// Strips VCRR's DJ / station-ID / commercial / news refs from the cloned station's
+/// `RadioStationSettings` asset (`+0x14..alen`), matching `c4k3ss/GTA-VI-Spotify-Radio`
+/// so vanilla radio hosts never bleed in mid-song while keeping the carrier stream intact.
+unsafe fn sanitize_cloned_station_asset(st: usize) {
+    if !is_canon_ptr(st) || !is_readable(st + 0x360, 8) {
+        return;
+    }
+    let asset = unsafe { *((st + 0x360) as *const usize) };
+    if !is_canon_ptr(asset) || !is_writable(asset, ST_ASSET_MAX) {
+        return;
+    }
+    let a = unsafe { std::slice::from_raw_parts_mut(asset as *mut u8, ST_ASSET_MAX) };
+    let mut alen = ST_ASSET_MAX;
+    for k in 12..ST_ASSET_MAX - 5 {
+        if a[k] == 0x10 && a[k + 2] == 0xA0 && a[k + 3] == 0xAA && a[k + 4] == 0xAA {
+            alen = k;
+            break;
+        }
+    }
+    for x in &mut a[alen..] {
+        *x = 0;
+    }
+    if alen > 0x48 {
+        unsafe { std::ptr::write_unaligned((asset + 0x3C) as *mut u32, 0) };
+        a[0x40..alen].fill(0);
+    }
+    unsafe {
+        std::ptr::write_unaligned((asset + 0x38) as *mut u32, 0);
+        std::ptr::write_unaligned((asset + 0x14) as *mut u32, 0xFFFF_FFFF);
+    }
+    a[0x18..0x40].fill(0);
+    unsafe {
+        std::ptr::write_unaligned((asset + 0x2C) as *mut u32, 0xFFFF_FFFF);
+    }
+}
 
 unsafe fn ensure_station_injected(base: usize) -> usize {
     let existing = YT_STATION_PTR.load(Ordering::Acquire);
@@ -1191,7 +1442,7 @@ unsafe fn ensure_station_injected(base: usize) -> usize {
         std::ptr::write_unaligned((page + ST_ASSET_OFF + 0x01) as *mut u32, YT_STATION_FLAGS);
         *((page + ST_ASSET_OFF + 0x08) as *mut u32) = YT_MUSIC_HASH;
         *((page + ST_ASSET_OFF + 0x0C) as *mut u32) = YT_MUSIC_ORDER;
-        *((page + ST_ASSET_OFF + 0x2C) as *mut u32) = 0xFFFF_FFFF;
+        sanitize_cloned_station_asset(page);
 
         let idx = num_stations as usize;
         *((g_radio + 0x40 + idx * 8) as *mut usize) = page;
@@ -1303,19 +1554,20 @@ fn push_pcm_i16(pcm: &[u8]) {
     YT_RING_W.store(w, Ordering::Release);
 }
 
-fn audio_worker() {
-    let pcm_port = CFG_PCM_PORT.load(Ordering::Relaxed) as u16;
-    let pcm_addr: SocketAddr = ([127, 0, 0, 1], pcm_port).into();
-    let mut stream: Option<TcpStream> = None;
-    let mut buf = [0u8; 4096];
-    let mut rem = [0u8; 4];
-    let mut rem_len = 0usize;
+/// Dedicated HTTP control + metadata + 256 KB cover-art worker thread.
+/// Completely decoupled from `audio_worker()` so fetching album art or sending `/next`/`/meta`
+/// can NEVER stall the TCP PCM reader or cause an intro cut at the start of a track!
+fn ctrl_worker() {
     let mut last_meta_ms = 0u64;
-    let mut last_active_ms = 0u64;
     let mut sent_paused = false;
-    let mut offline_shown = false;
 
     while !SHUTDOWN.load(Ordering::Acquire) {
+        let mut did_work = false;
+        if YT_CTRL_TUNED_OFF.swap(false, Ordering::AcqRel) {
+            sent_paused = false;
+            let _ = http_get_text("/tuned?on=0");
+            did_work = true;
+        }
         while let Some(cmd) = pop_cmd() {
             let path = match cmd {
                 1 => "/next",
@@ -1326,28 +1578,76 @@ fn audio_worker() {
                 6 => "/voice?on=0",
                 _ => "/meta",
             };
+            if cmd <= 3 {
+                // Flush stale ring tail BEFORE the HTTP skip call so the new song's 150ms burst is never chopped!
+                request_ring_flush();
+            }
             if let Some(body) = http_get_text(path) {
                 apply_meta(&body);
             }
             last_meta_ms = wall_now_ms();
+            did_work = true;
         }
 
+        let base = IMAGE_BASE.load(Ordering::Relaxed);
+        let now_ms = wall_now_ms();
+        let connected = YT_CONNECTED.load(Ordering::Acquire);
+        let conn_age_ms = now_ms.saturating_sub(YT_CONNECTED_AT_MS.load(Ordering::Relaxed));
+        let last_hit = YT_LAST_HIT_MS.load(Ordering::Relaxed);
+        let mixer_silent = connected
+            && conn_age_ms > 500
+            && (last_hit == 0 || now_ms.saturating_sub(last_hit) > 180);
+        if is_game_paused(base) || mixer_silent {
+            if connected && !sent_paused {
+                sent_paused = true;
+                let _ = http_get_text("/pause?on=1");
+                did_work = true;
+            }
+        } else if sent_paused {
+            sent_paused = false;
+            if connected {
+                let _ = http_get_text("/pause?on=0");
+                did_work = true;
+            }
+        }
+
+        if connected && !sent_paused && now_ms.saturating_sub(last_meta_ms) >= 900 {
+            last_meta_ms = now_ms;
+            if let Some(body) = http_get_text("/meta") {
+                apply_meta(&body);
+            }
+            did_work = true;
+        }
+        if !did_work {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+    }
+    let _ = http_get_text("/tuned?on=0");
+}
+
+/// Pure, non-blocking TCP PCM stream reader -> `YT_RING`.
+/// Zero HTTP calls on this thread so tracks start cleanly with zero intro cut!
+fn audio_worker() {
+    // Boost PCM reader to THREAD_PRIORITY_HIGHEST (+2) so OS/Wine never starves audio during game slowdowns!
+    unsafe { let _ = SetThreadPriority(GetCurrentThread(), 2); }
+    let pcm_port = CFG_PCM_PORT.load(Ordering::Relaxed) as u16;
+    let pcm_addr: SocketAddr = ([127, 0, 0, 1], pcm_port).into();
+    let mut stream: Option<TcpStream> = None;
+    let mut buf = [0u8; 16384];
+    let mut rem = [0u8; 4];
+    let mut rem_len = 0usize;
+    let mut last_active_ms = 0u64;
+    let mut offline_shown = false;
+
+    while !SHUTDOWN.load(Ordering::Acquire) {
         let base = IMAGE_BASE.load(Ordering::Relaxed);
         let now_ms = wall_now_ms();
         if is_game_paused(base) {
             if stream.is_some() {
                 last_active_ms = now_ms;
-                if !sent_paused {
-                    sent_paused = true;
-                    let _ = http_get_text("/pause?on=1");
-                }
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(40));
             continue;
-        } else if sent_paused {
-            sent_paused = false;
-            let _ = http_get_text("/pause?on=0");
-            last_active_ms = now_ms;
         }
 
         let recent_wp = now_ms.saturating_sub(YT_LAST_HIT_MS.load(Ordering::Relaxed)) < 2_500;
@@ -1359,28 +1659,29 @@ fn audio_worker() {
         if !active {
             if stream.is_some() && now_ms.saturating_sub(last_active_ms) > 1_500 {
                 stream = None;
-                sent_paused = false;
-                let _ = http_get_text("/tuned?on=0");
+                YT_CONNECTED.store(false, Ordering::Release);
+                YT_CTRL_TUNED_OFF.store(true, Ordering::Release);
             }
             std::thread::sleep(Duration::from_millis(20));
             continue;
         }
 
-        let just_connected = if stream.is_none() {
+        if stream.is_none() {
             match TcpStream::connect_timeout(&pcm_addr, Duration::from_millis(400)) {
                 Ok(s) => {
                     let _ = s.set_read_timeout(Some(Duration::from_millis(35)));
                     let _ = s.set_nodelay(true);
-                    let w = YT_RING_W.load(Ordering::Acquire);
-                    YT_RING_R.store(w, Ordering::Release);
-                    YT_PRIMED.store(false, Ordering::Release);
+                    request_ring_flush();
                     stream = Some(s);
                     rem_len = 0;
                     offline_shown = false;
+                    YT_CTRL_TUNED_OFF.store(false, Ordering::Release);
+                    YT_CONNECTED_AT_MS.store(wall_now_ms(), Ordering::Relaxed);
+                    YT_CONNECTED.store(true, Ordering::Release);
                     log_line(&format!("[radio] Connected to daemon PCM tcp://127.0.0.1:{pcm_port}"));
-                    true
                 }
                 Err(_) => {
+                    YT_CONNECTED.store(false, Ordering::Release);
                     if !offline_shown {
                         offline_shown = true;
                         update_wheel_metadata("Daemon offline", "Start gtavi-ytmusic-daemon");
@@ -1389,21 +1690,13 @@ fn audio_worker() {
                     continue;
                 }
             }
-        } else {
-            false
-        };
-
-        if !just_connected && now_ms.saturating_sub(last_meta_ms) >= 900 {
-            last_meta_ms = now_ms;
-            if let Some(body) = http_get_text("/meta") {
-                apply_meta(&body);
-            }
         }
 
         if let Some(s) = stream.as_mut() {
             match s.read(&mut buf) {
                 Ok(0) => {
                     stream = None;
+                    YT_CONNECTED.store(false, Ordering::Release);
                     std::thread::sleep(Duration::from_millis(200));
                 }
                 Ok(n) => {
@@ -1433,12 +1726,13 @@ fn audio_worker() {
                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
                 Err(_) => {
                     stream = None;
+                    YT_CONNECTED.store(false, Ordering::Release);
                     std::thread::sleep(Duration::from_millis(250));
                 }
             }
         }
     }
-    let _ = http_get_text("/tuned?on=0");
+    YT_CONNECTED.store(false, Ordering::Release);
 }
 
 // =========================================================================
@@ -1457,7 +1751,9 @@ pub fn run_main_loop(base: usize, cfg: Config) {
     CFG_VOICE_SEARCH.store(cfg.voice_search, Ordering::Relaxed);
     let gain = 10.0f32.powf(cfg.volume_db / 20.0).clamp(0.1, 2.5);
     CFG_VOL_GAIN_BITS.store(gain.to_bits(), Ordering::Relaxed);
-    let comp_db = (cfg.dialogue_dip_db.clamp(-18.0, 0.0) - (-11.0f32)).clamp(-12.0, 11.0);
+    // Never blindly boost above 1.0x (+0 dB): distant ambient/phone conversations do not apply
+    // GTA VI's -11 dB car-dialogue submix duck, so positive compensation causes sudden volume spikes.
+    let comp_db = (cfg.dialogue_dip_db.clamp(-18.0, 0.0) - (-11.0f32)).clamp(-12.0, 0.0);
     let comp_mult = 10.0f32.powf(comp_db / 20.0);
     CFG_DIALOGUE_COMP_BITS.store(comp_mult.to_bits(), Ordering::Relaxed);
 
@@ -1477,6 +1773,9 @@ pub fn run_main_loop(base: usize, cfg: Config) {
     let _audio = std::thread::Builder::new()
         .name("yt_music_pcm".to_string())
         .spawn(audio_worker);
+    let _ctrl = std::thread::Builder::new()
+        .name("yt_music_ctrl".to_string())
+        .spawn(ctrl_worker);
 
     let mut prev_hk_mask = 0u32;
     let mut wheel_open_first = false;
@@ -1499,7 +1798,17 @@ pub fn run_main_loop(base: usize, cfg: Config) {
             YT_WAS_TUNED.store(active, Ordering::Release);
 
             let kbd_focused = is_game_focused() && !paused;
-            let (pad, rt_down) = if !paused { read_xinput_state() } else { (0, false) };
+            let (pad, rt_down, phys_pad_active) = if !paused { read_xinput_state(base) } else { (0, false, false) };
+            static LAST_IS_KBM: AtomicBool = AtomicBool::new(false);
+            if phys_pad_active {
+                LAST_IS_KBM.store(false, Ordering::Relaxed);
+            } else if kbd_focused
+                && (vk_down(true, 0x57) || vk_down(true, 0x41) || vk_down(true, 0x53) || vk_down(true, 0x44)
+                    || vk_down(true, 0x25) || vk_down(true, 0x27) || vk_down(true, 0x20) || vk_down(true, 0x52)
+                    || vk_down(true, 0x54) || ctrl_down(true))
+            {
+                LAST_IS_KBM.store(true, Ordering::Relaxed);
+            }
             let dpad_left = (pad & 0x0004) != 0;
             let r3_down = (pad & 0x0080) != 0;
             if !dpad_left {
@@ -1507,11 +1816,29 @@ pub fn run_main_loop(base: usize, cfg: Config) {
             } else if !r3_down {
                 wheel_open_first = true;
             }
-            let wheel_ui_open = is_hud_quick_select_open(base);
-            let pad_wheel = wheel_ui_open && ((dpad_left && wheel_open_first) || world_wheel_yt);
-            // If player is already holding RT (driving throttle) when opening the Radio Wheel,
-            // require RT to be released and pressed fresh before firing Switch Feed.
-            if !rt_down {
+            let (wheel_ui_open, radio_tab_open, yt_slot) = query_radio_wheel_state(base);
+            static LAST_RADIO_TAB_MS: AtomicU64 = AtomicU64::new(0);
+            if radio_tab_open || world_wheel_yt {
+                LAST_RADIO_TAB_MS.store(now_ms, Ordering::Relaxed);
+            }
+            // 180ms close-race grace: pressing `B` (`R`/`Backspace` on KBM) can start closing the Radio Wheel on the
+            // same frame before our poll runs — keep `pad_wheel` valid across that transition!
+            let pad_wheel = radio_tab_open
+                || world_wheel_yt
+                || now_ms.saturating_sub(LAST_RADIO_TAB_MS.load(Ordering::Relaxed)) <= 180;
+            let _ = wheel_open_first;
+            let is_kbm_now = !phys_pad_active && LAST_IS_KBM.load(Ordering::Relaxed);
+            let w_key_down = vk_down(kbd_focused, 0x57);
+            let lmb_down = vk_down(kbd_focused, 0x01);
+            // When driving with keyboard (`W` mapped to `RT`), never let `W` spam Switch Feed; bind `LMB` cleanly!
+            let feed_rt_down = if is_kbm_now {
+                lmb_down || (rt_down && !w_key_down)
+            } else {
+                rt_down
+            };
+            // If player is already holding RT/LMB when opening the Radio Wheel,
+            // require a fresh press before firing Switch Feed.
+            if !feed_rt_down {
                 rt_locked_until_release = false;
             } else if pad_wheel && !prev_pad_wheel {
                 rt_locked_until_release = true;
@@ -1522,41 +1849,51 @@ pub fn run_main_loop(base: usize, cfg: Config) {
             let voice_enabled = CFG_VOICE_SEARCH.load(Ordering::Relaxed);
             let in_vehicle = is_readable(base + RVA_G_PLAYER_VEHICLE, 8)
                 && is_canon_ptr(unsafe { *((base + RVA_G_PLAYER_VEHICLE) as *const usize) });
+            let want_jump = !active && pad_wheel && yt_slot.is_some();
             if CFG_NATIVE_PROMPTS.load(Ordering::Relaxed) {
                 unsafe {
                     prompts::sync_wheel_prompts(
                         base,
                         active && pad_wheel,
+                        want_jump,
                         voice_enabled,
                         YT_VOICE_LISTENING.load(Ordering::Relaxed),
+                        LAST_IS_KBM.load(Ordering::Relaxed),
                         wheel_ui_open,
                         in_vehicle,
                     )
                 };
             }
 
+            let ctrl = ctrl_down(kbd_focused);
+            let alt = alt_down(kbd_focused);
+            // Suppress X (`Space` on KBM virtual pad) while Ctrl is held so `Ctrl + Space` voice search never triggers Prev Track!
+            let x_down = ((pad & 0x4000) != 0
+                || (pad_wheel && !alt && (vk_down(kbd_focused, 0x58) || vk_down(kbd_focused, 0x20))))
+                && !ctrl;
             if active && !paused {
                 let pad_r3 = r3_down && !pad_wheel && (pad & 0x0100) == 0;
-                let ctrl = kbd_focused && unsafe { GetAsyncKeyState(0x11) } < 0;
-                let k_next = (pad_wheel && (pad & 0x2000) != 0)
+                let b_next_down = (pad & 0x2000) != 0
+                    || (pad_wheel && !ctrl && !alt && (vk_down(kbd_focused, 0x52) || vk_down(kbd_focused, 0x08)));
+                let k_next = (pad_wheel && b_next_down)
                     || (pad_r3 && (pad & 0x0008) != 0)
-                    || (ctrl && unsafe { GetAsyncKeyState(0x27) } < 0)
-                    || (kbd_focused && unsafe { GetAsyncKeyState(0xB0) } < 0);
-                let k_prev = (pad_wheel && (pad & 0x4000) != 0)
+                    || (ctrl && vk_down(kbd_focused, 0x27))
+                    || vk_down(kbd_focused, 0xB0);
+                let k_prev = (pad_wheel && x_down)
                     || (pad_r3 && (pad & 0x0004) != 0)
-                    || (ctrl && unsafe { GetAsyncKeyState(0x25) } < 0)
-                    || (kbd_focused && unsafe { GetAsyncKeyState(0xB1) } < 0);
-                let k_feed = (pad_wheel && rt_down && !rt_locked_until_release)
+                    || (ctrl && vk_down(kbd_focused, 0x25))
+                    || vk_down(kbd_focused, 0xB1);
+                let k_feed = (pad_wheel && feed_rt_down && !rt_locked_until_release)
                     || (pad_r3 && (pad & 0x0001) != 0)
-                    || (ctrl && unsafe { GetAsyncKeyState(0x26) } < 0);
+                    || (ctrl && vk_down(kbd_focused, 0x26));
                 let k_shuf = (pad_r3 && (pad & 0x0002) != 0)
-                    || (ctrl && unsafe { GetAsyncKeyState(0x28) } < 0);
+                    || (ctrl && vk_down(kbd_focused, 0x28));
                 let mask = (k_next as u32)
                     | ((k_prev as u32) << 1)
                     | ((k_feed as u32) << 2)
                     | ((k_shuf as u32) << 3);
                 let rising = mask & !prev_hk_mask;
-                prev_hk_mask = mask;
+                prev_hk_mask = mask | ((x_down as u32) << 1);
                 if (rising & 1) != 0 {
                     push_cmd(1);
                 } else if (rising & 2) != 0 {
@@ -1567,22 +1904,34 @@ pub fn run_main_loop(base: usize, cfg: Config) {
                     push_cmd(4);
                 }
                 if voice_enabled {
-                    // Voice Search Push-to-Talk: Hold Start (0x0010) on Radio Wheel, or Ctrl+Space
-                    let start_down = (pad & 0x0010) != 0;
-                    let space_down = kbd_focused && unsafe { GetAsyncKeyState(0x20) } < 0;
+                    // Voice Search Push-to-Talk:
+                    // - Gamepad: Hold Start (0x0010, excludes Esc) while Radio Wheel is open
+                    // - Keyboard: Hold T while Radio Wheel is open, or Hold Ctrl + Space anytime
+                    let esc_down = vk_down(kbd_focused, 0x1B);
+                    let start_down = (pad & 0x0010) != 0 && !esc_down;
+                    let space_down = vk_down(kbd_focused, 0x20);
+                    let t_voice_down = vk_down(kbd_focused, 0x54) && !ctrl && !alt;
                     let voice_was = YT_VOICE_LISTENING.load(Ordering::Acquire);
                     if !voice_was {
-                        if (pad_wheel && start_down) || (ctrl && space_down) {
+                        if (pad_wheel && start_down) || (pad_wheel && t_voice_down) || (ctrl && space_down) {
                             YT_VOICE_LISTENING.store(true, Ordering::Release);
                             push_cmd(5);
                         }
-                    } else if !start_down && !space_down {
+                    } else if !start_down && !space_down && !t_voice_down {
                         YT_VOICE_LISTENING.store(false, Ordering::Release);
                         push_cmd(6);
                     }
                 }
             } else {
-                prev_hk_mask = 0;
+                // Quick-jump shortcut: on the RADIO tab (while tuned to another station), tap X (`Space`/`X` on KBM) ->
+                // jumps the open Radio Wheel carousel straight onto YT MUSIC!
+                // Share bit 1 (k_prev) for X so active: false -> true while X is still held never fires /prev.
+                let q_x = want_jump && !paused && x_down;
+                let rising_qx = q_x && (prev_hk_mask & (1 << 1)) == 0;
+                prev_hk_mask = (x_down as u32) << 1;
+                if rising_qx {
+                    YT_JUMP_REQ.store(true, Ordering::Release);
+                }
                 if YT_VOICE_LISTENING.swap(false, Ordering::AcqRel) {
                     push_cmd(6);
                 }
@@ -1595,33 +1944,27 @@ pub fn run_main_loop(base: usize, cfg: Config) {
     }
 }
 
-/// Exact read-only replica of GTA VI's `IsQuickSelectWheelOpen` (`0x1420E6350` -> `0x1400E87B0` -> `0x145229570`).
-/// True ONLY while `hud_quick_select` (`0x2C79_0E9C` in `CUiHudManager 0x0999_ABD8`) is genuinely open.
-fn is_hud_quick_select_open(base: usize) -> bool {
+/// Returns `(quick_select_open, is_radio_tab_open, yt_music_tile_index)`:
+/// - Strictly gates on `inventory_audio_menu` (`0x9A00_EF05`) + `SV_ContentList` `AudioMenuTray`
+///   (`item_cnt >= 15` on RADIO tab, `<= 10` on VEHICLE / ON DEMAND!) so prompts never appear
+///   on `VEHICLE` options, `ON DEMAND` podcasts (`X = VIEW EPISODES`), tracklist, weapon, or trunk wheels.
+fn query_radio_wheel_state(base: usize) -> (bool, bool, Option<i32>) {
     const RVA_UI_HUD_MGR_PTR: usize = 0x0999_ABD8;
     const RVA_HUD_STD_STATE_VFN: usize = 0x04DF_8430;
-    const RVA_QUICK_SELECT_ALT_PTR: usize = 0x09DC_62D0;
     const HUD_QUICK_SELECT: u32 = 0x2C79_0E9C;
-    if !is_canon_ptr(base) {
-        return false;
-    }
-    if is_readable(base + RVA_QUICK_SELECT_ALT_PTR, 8) {
-        let p = unsafe { *((base + RVA_QUICK_SELECT_ALT_PTR) as *const usize) };
-        if is_canon_ptr(p) && is_readable(p + 0x0C, 1) && unsafe { *((p + 0x0C) as *const u8) } != 0 {
-            return true;
-        }
-    }
-    if !is_readable(base + RVA_UI_HUD_MGR_PTR, 8) {
-        return false;
+    const ACT_INVENTORY_AUDIO_MENU: u32 = 0x9A00_EF05;
+
+    if !is_canon_ptr(base) || !is_readable(base + RVA_UI_HUD_MGR_PTR, 8) {
+        return (false, false, None);
     }
     let mgr = unsafe { *((base + RVA_UI_HUD_MGR_PTR) as *const usize) };
     if !is_canon_ptr(mgr) || !is_readable(mgr + 0x20, 0x10) {
-        return false;
+        return (false, false, None);
     }
     let data = unsafe { *((mgr + 0x20) as *const usize) };
     let count = unsafe { *((mgr + 0x28) as *const u16) } as usize;
     if count == 0 || count > 2048 || !is_canon_ptr(data) || !is_readable(data, count * 16) {
-        return false;
+        return (false, false, None);
     }
     let mut lo = 0usize;
     let mut hi = count;
@@ -1635,24 +1978,62 @@ fn is_hud_quick_select_open(base: usize) -> bool {
         }
     }
     if lo >= count {
-        return false;
+        return (false, false, None);
     }
     let entry = data + lo * 16;
     if unsafe { *(entry as *const u32) } != HUD_QUICK_SELECT {
-        return false;
+        return (false, false, None);
     }
     let comp = unsafe { *((entry + 0x08) as *const usize) };
     if !is_canon_ptr(comp) || !is_readable(comp, 0x40) {
-        return false;
+        return (false, false, None);
     }
     let vtbl = unsafe { *(comp as *const usize) };
     if !is_canon_ptr(vtbl) || !is_readable(vtbl + 0x28, 8) {
-        return false;
+        return (false, false, None);
     }
     if unsafe { *((vtbl + 0x28) as *const usize) } != base + RVA_HUD_STD_STATE_VFN {
-        return false;
+        return (false, false, None);
     }
-    unsafe { *((comp + 0x3A) as *const u8) == 2 && *((comp + 0x38) as *const u16) == 0 }
+    let open = unsafe { *((comp + 0x3A) as *const u8) == 2 && *((comp + 0x38) as *const u16) == 0 };
+    if !open {
+        return (false, false, None);
+    }
+    let stack = unsafe { *((comp + 0x20) as *const usize) };
+    let fallback = unsafe { *((comp + 0x30) as *const u32) };
+    let activity_hash = if is_canon_ptr(stack) && is_readable(stack + 0x04, 12) {
+        let cnt = unsafe { *((stack + 0x04) as *const u32) } as usize;
+        if cnt > 0 && cnt <= 64 {
+            let arr = unsafe { *((stack + 0x08) as *const usize) };
+            if is_canon_ptr(arr) && is_readable(arr + (cnt - 1) * 8, 8) {
+                let top = unsafe { *((arr + (cnt - 1) * 8) as *const usize) };
+                if is_canon_ptr(top) && is_readable(top + 0x08, 4) {
+                    unsafe { *((top + 0x08) as *const u32) }
+                } else {
+                    fallback
+                }
+            } else {
+                fallback
+            }
+        } else {
+            fallback
+        }
+    } else {
+        fallback
+    };
+    if activity_hash != ACT_INVENTORY_AUDIO_MENU {
+        return (true, false, None);
+    }
+    if let Some((sv, _, item_cnt, _)) = unsafe { prompts::find_audio_menu_tray_nav_full(base) } {
+        if item_cnt >= 15 {
+            let live_child =
+                unsafe { prompts::find_yt_tile_in_sv(base, sv, item_cnt, YT_MUSIC_HASH, YT_MUSIC_ICON_KEY) }
+                    .map(|(ci, _, _, _)| ci);
+            return (true, true, live_child);
+        }
+        return (true, false, None);
+    }
+    (true, true, None)
 }
 
 pub fn shutdown(is_process_exit: bool) {

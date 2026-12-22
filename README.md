@@ -21,12 +21,12 @@ Your personal **YouTube Music** feeds as a native 3D radio station (**YT MUSIC**
 
 ## Controls
 
-| Action | Radio Wheel held (`D-Pad Left`) | Wheel-less Quick-Skip (`R3` held) | Keyboard |
+| Action | Radio Wheel held (`D-Pad Left` / `Left`) | Wheel-less Quick-Skip (`R3` held) | Keyboard |
 | :--- | :--- | :--- | :--- |
-| **Next Track** | `B` | `R3 + D-Pad Right` | `Ctrl + Right` / `Media Next` |
-| **Previous Track** | `X` | `R3 + D-Pad Left` | `Ctrl + Left` / `Media Prev` |
-| **Switch Feed** | `RT` (Right Trigger) | `R3 + D-Pad Up` | `Ctrl + Up` |
-| **Voice Search (PTT)** | Hold `Start` (`≡`) | — | Hold `Ctrl + Space` |
+| **Next Track** | `B` (`R` on KBM) | `R3 + D-Pad Right` | `Ctrl + Right` / `Media Next` |
+| **Previous Track / Quick-Jump to YT Music** | `X` (`Space` on KBM) | `R3 + D-Pad Left` | `Ctrl + Left` / `Media Prev` |
+| **Switch Feed** | `RT` (`LMB` on KBM) | `R3 + D-Pad Up` | `Ctrl + Up` |
+| **Voice Search (PTT)** | Hold `Start` (`≡`) / Hold `T` on KBM | — | Hold `Ctrl + Space` |
 | **Shuffle Queue** | — | `R3 + D-Pad Down` | `Ctrl + Down` |
 
 ## Requirements

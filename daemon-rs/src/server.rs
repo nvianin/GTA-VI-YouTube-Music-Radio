@@ -33,6 +33,7 @@ fn handle_pcm_client(radio: Arc<YtMusicRadio>, mut sock: TcpStream) {
     let Ok(writer_clone) = sock.try_clone() else {
         return;
     };
+    let _ = writer_clone.set_write_timeout(Some(Duration::from_millis(500)));
     radio.add_pcm_client(writer_clone);
 
     let _ = sock.set_read_timeout(Some(Duration::from_secs(2)));

@@ -5,7 +5,7 @@ use std::ffi::c_void;
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -56,6 +56,134 @@ pub fn is_canon_ptr(p: usize) -> bool {
     p >= 0x10000 && p < 0x0000_8000_0000_0000
 }
 
+#[link(name = "kernel32")]
+extern "system" {
+    fn AddVectoredExceptionHandler(first: u32, handler: VehHandler) -> *mut c_void;
+    fn RemoveVectoredExceptionHandler(handle: *mut c_void) -> u32;
+    fn GetTickCount64() -> u64;
+}
+
+type VehHandler = unsafe extern "system" fn(*mut ExceptionPointers) -> i32;
+
+#[repr(C)]
+struct ExceptionPointers {
+    record: *mut u32,
+    context: *mut u8,
+}
+
+const CTX_RIP: usize = 0xF8;
+const EXC_ACCESS_VIOLATION: u32 = 0xC000_0005;
+const EXC_GUARD_PAGE: u32 = 0x8000_0001;
+const EXC_IN_PAGE_ERROR: u32 = 0xC000_0006;
+
+std::arch::global_asm!(
+    ".section .text",
+    ".p2align 4",
+    ".globl ytm_probe_byte",
+    ".globl ytm_probe_insn",
+    ".globl ytm_probe_fail",
+    "ytm_probe_byte:",
+    "    xor eax, eax",
+    "ytm_probe_insn:",
+    "    movzx edx, byte ptr [rcx]",
+    "    mov eax, 1",
+    "ytm_probe_fail:",
+    "    ret",
+);
+
+extern "C" {
+    fn ytm_probe_byte(addr: usize) -> u32;
+    static ytm_probe_insn: u8;
+    static ytm_probe_fail: u8;
+}
+
+static PROBE_OK: AtomicBool = AtomicBool::new(false);
+static VEH_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+unsafe extern "system" fn ytm_veh(ep: *mut ExceptionPointers) -> i32 {
+    if ep.is_null() || (*ep).record.is_null() || (*ep).context.is_null() {
+        return 0;
+    }
+    let code = *(*ep).record;
+    if code != EXC_ACCESS_VIOLATION && code != EXC_GUARD_PAGE && code != EXC_IN_PAGE_ERROR {
+        return 0;
+    }
+    let rip = (*ep).context.add(CTX_RIP) as *mut u64;
+    if *rip as usize != (&raw const ytm_probe_insn) as usize {
+        return 0;
+    }
+    *rip = (&raw const ytm_probe_fail) as usize as u64;
+    -1
+}
+
+/// Installs a zero-`VirtualQuery` single-instruction VEH read probe so runtime
+/// readability checks never contend on Wine/Proton's process-wide memory lock.
+pub fn install_probe_handler() -> bool {
+    if PROBE_OK.load(Ordering::Acquire) {
+        return true;
+    }
+    let h = unsafe { AddVectoredExceptionHandler(1, ytm_veh) };
+    if h.is_null() {
+        return false;
+    }
+    VEH_HANDLE.store(h as usize, Ordering::Release);
+    let good = 0u64;
+    let ok_good = unsafe { ytm_probe_byte(&good as *const u64 as usize) } == 1;
+    let ok_bad = unsafe { ytm_probe_byte(0x1000) } == 0;
+    if ok_good && ok_bad {
+        PROBE_OK.store(true, Ordering::Release);
+        true
+    } else {
+        unsafe { RemoveVectoredExceptionHandler(h) };
+        VEH_HANDLE.store(0, Ordering::Release);
+        false
+    }
+}
+
+pub fn remove_probe_handler() {
+    PROBE_OK.store(false, Ordering::Release);
+    let h = VEH_HANDLE.swap(0, Ordering::AcqRel);
+    if h != 0 {
+        unsafe { RemoveVectoredExceptionHandler(h as *mut c_void) };
+    }
+}
+
+thread_local! {
+    static TLS_BAD_PAGES: std::cell::RefCell<[(usize, u64); 8]> = const { std::cell::RefCell::new([(0, 0); 8]) };
+    static TLS_WRITE_CACHE: std::cell::RefCell<[(usize, usize, bool, u64); 16]> =
+        const { std::cell::RefCell::new([(0, 0, false, 0); 16]) };
+}
+
+#[inline]
+fn probe_readable_range(addr: usize, end: usize) -> bool {
+    let now = unsafe { GetTickCount64() };
+    let first_page = addr & !0xFFF;
+    let last_page = (end - 1) & !0xFFF;
+    let bad_cached = TLS_BAD_PAGES.with(|c| {
+        let mut cache = c.borrow_mut();
+        for &(pg, ts) in cache.iter() {
+            if pg >= first_page && pg <= last_page && now.wrapping_sub(ts) < 250 {
+                return true;
+            }
+        }
+        let mut cur = addr;
+        loop {
+            if unsafe { ytm_probe_byte(cur) } == 0 {
+                cache.rotate_right(1);
+                cache[0] = (cur & !0xFFF, now);
+                return true;
+            }
+            let next = (cur & !0xFFF).wrapping_add(0x1000);
+            if next >= end || next < cur {
+                break;
+            }
+            cur = next;
+        }
+        false
+    });
+    !bad_cached
+}
+
 pub fn is_readable(addr: usize, len: usize) -> bool {
     if !is_canon_ptr(addr) || len == 0 {
         return false;
@@ -63,6 +191,9 @@ pub fn is_readable(addr: usize, len: usize) -> bool {
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
+    if PROBE_OK.load(Ordering::Acquire) {
+        return probe_readable_range(addr, end);
+    }
     let mut cur = addr;
     while cur < end {
         let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -108,6 +239,17 @@ pub fn is_writable(addr: usize, len: usize) -> bool {
     let Some(end) = addr.checked_add(len) else {
         return false;
     };
+    let now = unsafe { GetTickCount64() };
+    if let Some(ok) = TLS_WRITE_CACHE.with(|c| {
+        for &(b, e, ok, ts) in c.borrow().iter() {
+            if b <= addr && end <= e && now.wrapping_sub(ts) < 250 {
+                return Some(ok);
+            }
+        }
+        None
+    }) {
+        return ok;
+    }
     let mut cur = addr;
     while cur < end {
         let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
@@ -126,10 +268,18 @@ pub fn is_writable(addr: usize, len: usize) -> bool {
             return false;
         }
         let ok = (prot & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0;
+        let rbase = mbi.BaseAddress as usize;
+        let next = rbase.saturating_add(mbi.RegionSize);
+        if next > rbase {
+            TLS_WRITE_CACHE.with(|c| {
+                let mut cache = c.borrow_mut();
+                cache.rotate_right(1);
+                cache[0] = (rbase, next, ok, now);
+            });
+        }
         if !ok {
             return false;
         }
-        let next = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize);
         if next <= cur {
             return false;
         }

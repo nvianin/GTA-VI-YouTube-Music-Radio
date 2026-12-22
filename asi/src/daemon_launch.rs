@@ -165,7 +165,7 @@ else
   set -- -u "$target"
 fi
 if command -v steam-runtime-launch-client >/dev/null 2>&1; then
-  nohup steam-runtime-launch-client --host python3 "$@" </dev/null >>"$log" 2>&1 &
+  nohup steam-runtime-launch-client --host -- python3 "$@" </dev/null >>"$log" 2>&1 &
 else
   nohup python3 "$@" </dev/null >>"$log" 2>&1 &
 fi"#
@@ -180,7 +180,7 @@ else
   set --
 fi
 if command -v steam-runtime-launch-client >/dev/null 2>&1; then
-  nohup steam-runtime-launch-client --host "$target" "$@" </dev/null >>"$log" 2>&1 &
+  nohup steam-runtime-launch-client --host -- "$target" "$@" </dev/null >>"$log" 2>&1 &
 else
   nohup "$target" "$@" </dev/null >>"$log" 2>&1 &
 fi"#

@@ -34,7 +34,8 @@ fn main() {
         .unwrap_or_else(|| "defaults/env".to_string());
 
     log(&format!(
-        "Starting Rust YT MUSIC daemon v1.1.0 (PCM tcp://{}:{}, API http://{}:{}, browser={}, stt={}, cfg={}, cache={})",
+        "Starting Rust YT MUSIC daemon v{} (PCM tcp://{}:{}, API http://{}:{}, browser={}, stt={}, cfg={}, cache={})",
+        env!("CARGO_PKG_VERSION"),
         PCM_HOST,
         pcm_port,
         PCM_HOST,

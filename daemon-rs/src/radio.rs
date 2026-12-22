@@ -3,7 +3,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Write;
 use std::net::TcpStream;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -27,11 +27,19 @@ struct FeedSlot {
     loading: bool,
 }
 
+struct HistoryEntry {
+    feed_idx: usize,
+    custom_feed_label: Option<String>,
+    queue: Vec<Track>,
+    track_idx: usize,
+}
+
 struct RadioInner {
     feeds: Vec<FeedSlot>,
     feed_idx: usize,
     queue: Vec<Track>,
     track_idx: usize,
+    play_history: Vec<HistoryEntry>,
     track_gen: u64,
     nav_seq: u64,
     last_nav_dir: i32,
@@ -55,11 +63,22 @@ pub struct YtMusicRadio {
     skip_flag: AtomicBool,
     stop_flag: AtomicBool,
     voice_listening: AtomicBool,
+    voice_busy: AtomicBool,
+    voice_gen: AtomicU64,
+    voice_duck_bits: std::sync::atomic::AtomicU32,
     active_stream: Mutex<Option<Arc<PrebufferedStream>>>,
     prebuf: Mutex<HashMap<String, Arc<PrebufferedStream>>>,
     pcm_clients: Mutex<Vec<TcpStream>>,
-    voice_session: Mutex<Option<VoiceSession>>,
+    voice_session: Mutex<Option<(u64, VoiceSession)>>,
     pub art: Arc<ArtManager>,
+}
+
+struct VoiceBusyGuard(Arc<YtMusicRadio>);
+
+impl Drop for VoiceBusyGuard {
+    fn drop(&mut self) {
+        self.0.voice_busy.store(false, Ordering::Release);
+    }
 }
 
 impl YtMusicRadio {
@@ -85,6 +104,7 @@ impl YtMusicRadio {
                 feed_idx: 0,
                 queue: Vec::new(),
                 track_idx: 0,
+                play_history: Vec::new(),
                 track_gen: 1,
                 nav_seq: 1,
                 last_nav_dir: 1,
@@ -104,6 +124,9 @@ impl YtMusicRadio {
             skip_flag: AtomicBool::new(false),
             stop_flag: AtomicBool::new(false),
             voice_listening: AtomicBool::new(false),
+            voice_busy: AtomicBool::new(false),
+            voice_gen: AtomicU64::new(0),
+            voice_duck_bits: std::sync::atomic::AtomicU32::new(1.0_f32.to_bits()),
             active_stream: Mutex::new(None),
             prebuf: Mutex::new(HashMap::new()),
             pcm_clients: Mutex::new(Vec::new()),
@@ -347,6 +370,7 @@ impl YtMusicRadio {
                             fresh.retain(|t| t.video_id != cv);
                         }
                         if !fresh.is_empty() {
+                            push_history_locked(&mut st);
                             st.custom_feed_label = None;
                             st.queue = fresh;
                             st.track_idx = 0;
@@ -369,6 +393,7 @@ impl YtMusicRadio {
                     }
                 }
             } else {
+                push_history_locked(&mut st);
                 st.last_nav_dir = 1;
                 if let Some((idx, len, vid, thumb, artist, title)) = step_index_locked(&mut st, 1) {
                     st.track_gen += 1;
@@ -400,18 +425,61 @@ impl YtMusicRadio {
         {
             let mut st = self.inner.lock().unwrap();
             st.last_nav_dir = -1;
-            if let Some((idx, len, vid, thumb, artist, title)) = step_index_locked(&mut st, -1) {
+            let cur_vid = st.queue.get(st.track_idx).map(|t| t.video_id.clone());
+            let mut restored_hist = false;
+            while let Some(prev) = st.play_history.pop() {
+                if prev.queue.is_empty() {
+                    continue;
+                }
+                let pidx = prev.track_idx.min(prev.queue.len() - 1);
+                if cur_vid.as_deref() == Some(prev.queue[pidx].video_id.as_str()) {
+                    continue;
+                }
+                let tr = &prev.queue[pidx];
+                let vid = tr.video_id.clone();
+                let thumb = tr.thumb_url.clone();
+                let artist = tr.artist.clone();
+                let title = tr.title.clone();
+                let len = prev.queue.len();
+                st.feed_idx = prev.feed_idx.min(st.feeds.len().saturating_sub(1));
+                st.custom_feed_label = prev.custom_feed_label;
+                st.queue = prev.queue;
+                st.track_idx = pidx;
+                st.loading_feed = false;
                 st.track_gen += 1;
                 st.nav_seq += 1;
                 st.recent_ring.clear();
                 if st.custom_feed_label.is_none() {
                     let fi = st.feed_idx;
                     if let Some(slot) = st.feeds.get_mut(fi) {
-                        slot.saved_idx = idx;
+                        slot.saved_idx = pidx;
                     }
                 }
                 art_enq = Some((vid, thumb));
-                log(&format!("PREV -> [{}/{}] {} - {}", idx + 1, len, artist, title));
+                log(&format!(
+                    "PREV (history) -> [{}/{}] {} - {}",
+                    pidx + 1,
+                    len,
+                    artist,
+                    title
+                ));
+                restored_hist = true;
+                break;
+            }
+            if !restored_hist {
+                if let Some((idx, len, vid, thumb, artist, title)) = step_index_locked(&mut st, -1) {
+                    st.track_gen += 1;
+                    st.nav_seq += 1;
+                    st.recent_ring.clear();
+                    if st.custom_feed_label.is_none() {
+                        let fi = st.feed_idx;
+                        if let Some(slot) = st.feeds.get_mut(fi) {
+                            slot.saved_idx = idx;
+                        }
+                    }
+                    art_enq = Some((vid, thumb));
+                    log(&format!("PREV -> [{}/{}] {} - {}", idx + 1, len, artist, title));
+                }
             }
         }
         if let Some((vid, thumb)) = art_enq {
@@ -425,6 +493,7 @@ impl YtMusicRadio {
     pub fn cmd_feed(self: &Arc<Self>, idx_opt: Option<usize>) {
         let (target, cached_hit, feed_name, art_enq) = {
             let mut st = self.inner.lock().unwrap();
+            push_history_locked(&mut st);
             let n = st.feeds.len().max(1);
             let target = match idx_opt {
                 Some(i) => i % n,
@@ -536,17 +605,23 @@ impl YtMusicRadio {
             return;
         }
         let mut guard = self.voice_session.lock().unwrap();
-        if guard.is_some() {
+        if guard.is_some()
+            || self
+                .voice_busy
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+        {
             return;
         }
         match VoiceSession::start() {
             Ok(sess) => {
                 let started_at = sess.started_at;
-                *guard = Some(sess);
+                let my_gen = self.voice_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                *guard = Some((my_gen, sess));
                 self.voice_listening.store(true, Ordering::SeqCst);
                 drop(guard);
 
-                self.set_voice_status("Listening...", "Speak song name, release Start", 0.0);
+                self.set_voice_status("Listening...", "Speak song name, then release", 0.0);
                 self.broadcast_chime(&[(587.3, 0.045), (880.0, 0.055)]);
                 log("VOICE PTT -> Listening...");
 
@@ -559,7 +634,7 @@ impl YtMusicRadio {
                         .lock()
                         .unwrap()
                         .as_ref()
-                        .map(|s| s.started_at == started_at)
+                        .map(|(g, s)| *g == my_gen && s.started_at == started_at)
                         .unwrap_or(false);
                     if still {
                         r.cmd_voice_stop();
@@ -567,9 +642,14 @@ impl YtMusicRadio {
                 });
             }
             Err(e) => {
+                self.voice_busy.store(false, Ordering::Release);
                 drop(guard);
                 log(&e);
-                self.set_voice_status("No mic recorder", "Install pw-record / arecord", 3.0);
+                #[cfg(windows)]
+                let hint = "Check Windows mic privacy";
+                #[cfg(not(windows))]
+                let hint = "Install pw-record / arecord";
+                self.set_voice_status("No mic recorder", hint, 3.0);
             }
         }
     }
@@ -577,22 +657,42 @@ impl YtMusicRadio {
     pub fn cmd_voice_stop(self: &Arc<Self>) {
         let sess = {
             let mut guard = self.voice_session.lock().unwrap();
-            let s = guard.take();
-            if s.is_some() {
-                self.voice_listening.store(false, Ordering::SeqCst);
-            }
-            s
+            guard.take()
         };
-        let Some(session) = sess else {
+        let Some((my_gen, session)) = sess else {
             return;
         };
+        let busy_guard = VoiceBusyGuard(Arc::clone(self));
 
-        self.broadcast_chime(&[(784.0, 0.040), (523.3, 0.050)]);
-        self.set_voice_status("Transcribing...", "YT MUSIC Voice Search", 0.0);
+        // Ignore accidental micro-taps (< 320 ms) so tapping Start never flashes "Nothing heard"!
+        if session.started_at.elapsed() < Duration::from_millis(320) {
+            self.voice_listening.store(false, Ordering::SeqCst);
+            thread::spawn(move || {
+                let _busy = busy_guard;
+                let _ = session.stop_and_collect(0);
+            });
+            if self.voice_gen.load(Ordering::Acquire) == my_gen {
+                let mut st = self.inner.lock().unwrap();
+                st.voice_status = None;
+                st.voice_status_until = None;
+                st.track_gen += 1;
+            }
+            return;
+        }
 
+        // Keep the music ducked and hold off the stop chime during the 450 ms post-release
+        // grace tail so neither music nor chime bleeds into the final words!
         let r = Arc::clone(self);
         thread::spawn(move || {
-            let raw_pcm = session.stop_and_collect();
+            let raw_pcm = session.stop_and_collect(450);
+            r.voice_listening.store(false, Ordering::SeqCst);
+            drop(busy_guard);
+            if r.voice_gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
+            r.broadcast_chime(&[(784.0, 0.040), (523.3, 0.050)]);
+            r.set_voice_status("Transcribing...", "YT MUSIC Voice Search", 0.0);
+
             let (wav_opt, loudest, gain) = normalize_pcm_to_wav(&raw_pcm, 16_000);
             let Some(wav_bytes) = wav_opt else {
                 log(&format!(
@@ -600,7 +700,9 @@ impl YtMusicRadio {
                     loudest,
                     raw_pcm.len()
                 ));
-                r.set_voice_status("Nothing heard", "Hold Start & speak", 2.2);
+                if r.voice_gen.load(Ordering::Acquire) == my_gen {
+                    r.set_voice_status("Nothing heard", "Hold Start & speak", 2.2);
+                }
                 return;
             };
             let t0 = Instant::now();
@@ -619,6 +721,9 @@ impl YtMusicRadio {
                 raw_text,
                 query
             ));
+            if r.voice_gen.load(Ordering::Acquire) != my_gen {
+                return;
+            }
             let qlow = query.to_ascii_lowercase();
             if query.is_empty()
                 || matches!(qlow.as_str(), "you" | "thank you" | "silence" | "[blank_audio]")
@@ -626,42 +731,138 @@ impl YtMusicRadio {
                 r.set_voice_status("Didn't catch that", "Try holding Start again", 2.2);
                 return;
             }
-            r.cmd_search(query);
+            r.cmd_search_inner(query, my_gen);
         });
     }
 
     pub fn cmd_search(self: &Arc<Self>, raw_query: String) {
+        let my_gen = self.voice_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.cmd_search_inner(raw_query, my_gen);
+    }
+
+    fn cmd_search_inner(self: &Arc<Self>, raw_query: String, my_gen: u64) {
         let q = clean_voice_query(&raw_query);
-        if q.is_empty() {
+        if q.is_empty() || self.voice_gen.load(Ordering::Acquire) != my_gen {
             return;
         }
         self.set_voice_status("Searching...", &q, 0.0);
         let Some(tr) = ytm_search_song(&q) else {
             log(&format!("SEARCH '{}' -> no results", q));
-            self.set_voice_status("No match", &q, 2.8);
+            if self.voice_gen.load(Ordering::Acquire) == my_gen {
+                self.set_voice_status("No match", &q, 2.8);
+            }
             return;
         };
+        if self.voice_gen.load(Ordering::Acquire) != my_gen {
+            return;
+        }
         log(&format!(
-            "SEARCH '{}' -> Playing '{} - {}' ({}) + building Song Radio!",
+            "SEARCH '{}' -> Prebuffering '{} - {}' ({}) before switching!",
             q, tr.artist, tr.title, tr.video_id
         ));
         self.art.enqueue(&tr.video_id, tr.thumb_url.clone(), true);
+        self.set_voice_status(&tr.title, "Loading track...", 0.0);
+
+        // Keep the current song playing seamlessly while we resolve + decode the first 150ms of
+        // the searched track (with automatic non-403 fallback retry BEFORE cutting the current song!).
+        let mut ready_pb: Option<Arc<PrebufferedStream>> = None;
+        let sb_r = Arc::clone(self);
+        let sb_vid = tr.video_id.clone();
+        let sb_handle = thread::spawn(move || sb_r.get_sponsorblock_cached(&sb_vid));
+        let mut stream_url_opt = self.resolve_track_url(&tr, false);
+        let (skips, sb_dur) = sb_handle.join().unwrap_or_else(|_| (Vec::new(), 0.0));
+        let eff_dur = if sb_dur > 0.0 { sb_dur } else { tr.duration };
+        for attempt in 0..2 {
+            if self.voice_gen.load(Ordering::Acquire) != my_gen {
+                break;
+            }
+            let Some(ref u) = stream_url_opt else {
+                break;
+            };
+            let (ff_args, sb_note) = build_ffmpeg_args(u, &skips, eff_dur);
+            if let Ok(pb) = PrebufferedStream::spawn(tr.video_id.clone(), &ff_args, sb_note) {
+                if pb.wait_ready(3, Duration::from_secs(5)) {
+                    ready_pb = Some(pb);
+                    break;
+                }
+                let err_hint = pb.err_text();
+                pb.close();
+                if err_hint.contains("403") {
+                    // Direct googlevideo URL rejected raw ffmpeg with 403 -> jump straight to yt-dlp pipe
+                    break;
+                }
+                if attempt == 0 {
+                    log(&format!(
+                        "SEARCH prebuffer retry ({}) -> switching to fallback client for '{}'",
+                        if err_hint.is_empty() { "empty" } else { &err_hint },
+                        tr.title
+                    ));
+                    self.inner.lock().unwrap().url_cache.remove(&tr.video_id);
+                    stream_url_opt = self.resolve_track_url(&tr, true);
+                }
+            } else {
+                break;
+            }
+        }
+        if ready_pb.is_none() && self.voice_gen.load(Ordering::Acquire) == my_gen {
+            log(&format!(
+                "SEARCH direct URL failed -> piping via yt-dlp fallback for '{}'",
+                tr.title
+            ));
+            let cargs = crate::ytm::cookie_args(&self.cfg);
+            if let Ok(pb) = PrebufferedStream::spawn_ytdlp_pipe(
+                tr.video_id.clone(),
+                &cargs,
+                "yt-dlp pipe".into(),
+            ) {
+                if pb.wait_ready(3, Duration::from_secs(16)) {
+                    ready_pb = Some(pb);
+                } else {
+                    pb.close();
+                }
+            }
+        }
+
+        if self.voice_gen.load(Ordering::Acquire) != my_gen {
+            if let Some(pb) = ready_pb {
+                pb.close();
+            }
+            return;
+        }
+
+        let Some(pb) = ready_pb else {
+            log(&format!("SEARCH '{}' -> track '{}' unavailable", q, tr.title));
+            self.set_voice_status("Track unavailable", &tr.title, 2.8);
+            return;
+        };
 
         let seed_vid = tr.video_id.clone();
         let seed_title = tr.title.clone();
-        let my_seq = {
+        let (my_seq_opt, displaced_pb) = {
             let mut st = self.inner.lock().unwrap();
-            st.voice_status = None;
-            st.voice_status_until = None;
-            let short_t: String = tr.title.chars().take(28).collect();
-            st.custom_feed_label = Some(format!("Radio: {}", short_t));
-            st.queue = vec![tr];
-            st.track_idx = 0;
-            st.track_gen += 1;
-            st.nav_seq += 1;
-            st.last_nav_dir = 1;
-            st.recent_ring.clear();
-            st.nav_seq
+            if self.voice_gen.load(Ordering::Acquire) != my_gen {
+                (None, Some(pb))
+            } else {
+                push_history_locked(&mut st);
+                st.voice_status = None;
+                st.voice_status_until = None;
+                let short_t: String = tr.title.chars().take(28).collect();
+                st.custom_feed_label = Some(format!("Radio: {}", short_t));
+                st.queue = vec![tr];
+                st.track_idx = 0;
+                st.track_gen += 1;
+                st.nav_seq += 1;
+                st.last_nav_dir = 1;
+                st.recent_ring.clear();
+                let old = self.prebuf.lock().unwrap().insert(seed_vid.clone(), pb);
+                (Some(st.nav_seq), old)
+            }
+        };
+        if let Some(old) = displaced_pb {
+            old.close();
+        }
+        let Some(my_seq) = my_seq_opt else {
+            return;
         };
         self.skip_flag.store(true, Ordering::SeqCst);
         self.kill_active_stream();
@@ -725,14 +926,31 @@ impl YtMusicRadio {
     }
 
     fn broadcast_pcm(&self, chunk: &[u8]) {
-        let payload: Vec<u8> = if self.voice_listening.load(Ordering::Relaxed) {
-            let mut ducked = Vec::with_capacity(chunk.len());
-            for pair in chunk.chunks_exact(2) {
-                let s = i16::from_le_bytes([pair[0], pair[1]]);
-                let d = ((s as f32) * 0.14) as i16;
-                ducked.extend_from_slice(&d.to_le_bytes());
+        let target_gain: f32 = if self.voice_listening.load(Ordering::Relaxed) {
+            0.14
+        } else {
+            1.0
+        };
+        let mut cur_gain = f32::from_bits(self.voice_duck_bits.load(Ordering::Relaxed));
+        if !cur_gain.is_finite() || !(0.0..=1.0).contains(&cur_gain) {
+            cur_gain = target_gain;
+        }
+        let payload: Vec<u8> = if (cur_gain - 1.0).abs() > 0.002 || (target_gain - 1.0).abs() > 0.002 {
+            // Smooth per-frame CarPlay-style ramp (~45ms attack, ~90ms release @ 48 kHz)
+            let alpha = if target_gain < cur_gain { 0.0014_f32 } else { 0.0007_f32 };
+            let mut out = Vec::with_capacity(chunk.len());
+            for frame in chunk.chunks_exact(4) {
+                cur_gain += (target_gain - cur_gain) * alpha;
+                let l = (i16::from_le_bytes([frame[0], frame[1]]) as f32 * cur_gain) as i16;
+                let r = (i16::from_le_bytes([frame[2], frame[3]]) as f32 * cur_gain) as i16;
+                out.extend_from_slice(&l.to_le_bytes());
+                out.extend_from_slice(&r.to_le_bytes());
             }
-            ducked
+            if (target_gain - cur_gain).abs() < 0.002 {
+                cur_gain = target_gain;
+            }
+            self.voice_duck_bits.store(cur_gain.to_bits(), Ordering::Relaxed);
+            out
         } else {
             chunk.to_vec()
         };
@@ -975,7 +1193,8 @@ impl YtMusicRadio {
                 (tlist, cur)
             };
 
-            let keep_vids: HashSet<String> = targets.iter().map(|t| t.video_id.clone()).collect();
+            let mut keep_vids: HashSet<String> = targets.iter().map(|t| t.video_id.clone()).collect();
+            keep_vids.insert(cur_tr.video_id.clone());
             let to_close: Vec<Arc<PrebufferedStream>> = {
                 let mut map = self.prebuf.lock().unwrap();
                 let stale_keys: Vec<String> = map
@@ -1104,6 +1323,7 @@ impl YtMusicRadio {
             let mut stream_opt = self.take_prebuf(&track.video_id);
             let used_prebuf = stream_opt.is_some();
             let mut tried_cookie_retry = false;
+            let mut tried_pipe_retry = false;
 
             if stream_opt.is_none() {
                 // Cold path: fetch SponsorBlock in parallel with yt-dlp URL resolve
@@ -1219,55 +1439,94 @@ impl YtMusicRadio {
                     PopResult::Timeout => continue,
                     PopResult::Eof => {
                         if chunks_sent < 20
-                            && !tried_cookie_retry
                             && !self.skip_flag.load(Ordering::Relaxed)
                             && self.inner.lock().unwrap().nav_seq == my_seq
                         {
-                            let err_hint = stream.err_text();
-                            let err_disp = if err_hint.is_empty() { "0 bytes" } else { &err_hint };
-                            log(&format!(
-                                "Track failed early ({} chunks, {}) -> retrying fresh client/cookies: {}",
-                                chunks_sent, err_disp, track.title
-                            ));
-                            stream.close();
-                            tried_cookie_retry = true;
-                            self.inner.lock().unwrap().url_cache.remove(&track.video_id);
-                            if let Some(retry_url) = self.resolve_track_url(&track, true) {
-                                if !self.skip_flag.load(Ordering::Relaxed)
-                                    && self.inner.lock().unwrap().nav_seq == my_seq
-                                {
-                                    let (skips, sb_dur) =
-                                        self.get_sponsorblock_cached(&track.video_id);
-                                    let eff_dur =
-                                        if sb_dur > 0.0 { sb_dur } else { track.duration };
-                                    let (ff_args, sb_note) =
-                                        build_ffmpeg_args(&retry_url, &skips, eff_dur);
-                                    if let Ok(pb) = PrebufferedStream::spawn(
-                                        track.video_id.clone(),
-                                        &ff_args,
-                                        sb_note,
-                                    ) {
-                                        stream = pb;
-                                        *self.active_stream.lock().unwrap() =
-                                            Some(Arc::clone(&stream));
-                                        next_tick = Instant::now();
-                                        continue;
+                            if !tried_cookie_retry {
+                                let err_hint = stream.err_text();
+                                let err_disp = if err_hint.is_empty() { "0 bytes" } else { &err_hint };
+                                tried_cookie_retry = true;
+                                if !err_hint.contains("403") {
+                                    log(&format!(
+                                        "Track failed early ({} chunks, {}) -> retrying fresh client/cookies: {}",
+                                        chunks_sent, err_disp, track.title
+                                    ));
+                                    stream.close();
+                                    self.inner.lock().unwrap().url_cache.remove(&track.video_id);
+                                    if let Some(retry_url) = self.resolve_track_url(&track, true) {
+                                        if !self.skip_flag.load(Ordering::Relaxed)
+                                            && self.inner.lock().unwrap().nav_seq == my_seq
+                                        {
+                                            let (skips, sb_dur) =
+                                                self.get_sponsorblock_cached(&track.video_id);
+                                            let eff_dur =
+                                                if sb_dur > 0.0 { sb_dur } else { track.duration };
+                                            let (ff_args, sb_note) =
+                                                build_ffmpeg_args(&retry_url, &skips, eff_dur);
+                                            if let Ok(pb) = PrebufferedStream::spawn(
+                                                track.video_id.clone(),
+                                                &ff_args,
+                                                sb_note,
+                                            ) {
+                                                stream = pb;
+                                                *self.active_stream.lock().unwrap() =
+                                                    Some(Arc::clone(&stream));
+                                                next_tick = Instant::now();
+                                                continue;
+                                            }
+                                        }
                                     }
+                                }
+                            }
+                            if !tried_pipe_retry
+                                && !self.skip_flag.load(Ordering::Relaxed)
+                                && self.inner.lock().unwrap().nav_seq == my_seq
+                            {
+                                log(&format!(
+                                    "Track direct retry failed -> piping via yt-dlp fallback: {}",
+                                    track.title
+                                ));
+                                stream.close();
+                                tried_pipe_retry = true;
+                                let cargs = crate::ytm::cookie_args(&self.cfg);
+                                if let Ok(pb) = PrebufferedStream::spawn_ytdlp_pipe(
+                                    track.video_id.clone(),
+                                    &cargs,
+                                    "yt-dlp pipe".into(),
+                                ) {
+                                    stream = pb;
+                                    *self.active_stream.lock().unwrap() =
+                                        Some(Arc::clone(&stream));
+                                    next_tick = Instant::now();
+                                    continue;
                                 }
                             }
                         }
                         break;
                     }
-                    PopResult::Chunk(chunk) => {
+                    PopResult::Chunk(mut chunk) => {
                         if self.skip_flag.load(Ordering::Relaxed) {
                             skipped_or_idle = true;
                             break;
                         }
+                        // Silky 15ms micro fade-in on chunk 0 so every track start/skip/search is 100% click-free!
+                        if chunks_sent == 0 {
+                            let fade_frames = 720usize.min(chunk.len() / 4);
+                            for fi in 0..fade_frames {
+                                let g = (fi as f32) / (fade_frames as f32);
+                                let off = fi * 4;
+                                let l = (i16::from_le_bytes([chunk[off], chunk[off + 1]]) as f32 * g) as i16;
+                                let r = (i16::from_le_bytes([chunk[off + 2], chunk[off + 3]]) as f32 * g) as i16;
+                                chunk[off..off + 2].copy_from_slice(&l.to_le_bytes());
+                                chunk[off + 2..off + 4].copy_from_slice(&r.to_le_bytes());
+                            }
+                        }
                         self.broadcast_pcm(&chunk);
                         chunks_sent += 1;
 
-                        // Burst first 3 chunks (150ms) immediately so GTA VI's ring buffer primes in <15ms!
-                        if chunks_sent <= 3 {
+                        // Burst first 10 chunks (500ms) immediately from our 5s RAM prebuffer:
+                        // primes GTA VI's ring in <15ms AND gives a 500ms shock-absorber cushion against game hitches!
+                        if chunks_sent <= 10 {
                             next_tick = Instant::now();
                             continue;
                         }
@@ -1306,6 +1565,7 @@ impl YtMusicRadio {
                         ));
                         let _ = step_index_locked(&mut st, nav_dir);
                     } else {
+                        push_history_locked(&mut st);
                         st.last_nav_dir = 1;
                         let _ = step_index_locked(&mut st, 1);
                         if st.custom_feed_label.is_none() {
@@ -1425,6 +1685,28 @@ impl YtMusicRadio {
             "engine": "rust"
         })
     }
+}
+
+fn push_history_locked(st: &mut RadioInner) {
+    let Some(cur) = st.queue.get(st.track_idx) else {
+        return;
+    };
+    if let Some(last) = st.play_history.last() {
+        if let Some(lt) = last.queue.get(last.track_idx) {
+            if lt.video_id == cur.video_id {
+                return;
+            }
+        }
+    }
+    if st.play_history.len() >= 64 {
+        st.play_history.remove(0);
+    }
+    st.play_history.push(HistoryEntry {
+        feed_idx: st.feed_idx,
+        custom_feed_label: st.custom_feed_label.clone(),
+        queue: st.queue.clone(),
+        track_idx: st.track_idx,
+    });
 }
 
 fn step_index_locked(

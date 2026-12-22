@@ -1,6 +1,6 @@
 [package]
 name = "gtavi-ytmusic-daemon"
-version = "1.1.1"
+version = "1.1.2"
 edition = "2024"
 description = "Lean Rust companion daemon for GTA VI YouTube Music Radio with full feed, art, URL, and PCM preloading"
 

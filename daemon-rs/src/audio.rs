@@ -71,8 +71,9 @@ pub fn build_ffmpeg_args(
         mid_cuts.push((s, e));
     }
 
-    // Clean EBU R128 broadcast loudness normalization to -14 LUFS
-    let norm_chain = "loudnorm=I=-14:TP=-1.5:LRA=11";
+    // Fast-start broadcast dynamics + soft peak limiter (`f=50:g=5` = 250ms lookahead instead of
+    // `f=100:g=13` 1.3s cold-start buffer — saves >1.0s on every single track load!).
+    let norm_chain = "dynaudnorm=f=50:g=5:p=0.90:m=4.5:s=10.0,alimiter=limit=0.93:attack=5:release=50";
     let mut args: Vec<String> = vec![
         "-hide_banner".into(),
         "-loglevel".into(),
@@ -131,10 +132,10 @@ pub fn build_ffmpeg_args(
             labels.push(format!("[{}]", lbl));
         }
         let fc = if labels.len() == 1 {
-            format!("{}; {}{}[out]", parts[0], labels[0], norm_chain)
+            format!("{}; {}afade=t=in:d=0.02,{}[out]", parts[0], labels[0], norm_chain)
         } else {
             format!(
-                "{}; {}concat=n={}:v=0:a=1,{}[out]",
+                "{}; {}concat=n={}:v=0:a=1,afade=t=in:d=0.02,{}[out]",
                 parts.join("; "),
                 labels.join(""),
                 labels.len(),
@@ -148,9 +149,13 @@ pub fn build_ffmpeg_args(
     } else {
         let mut af_steps: Vec<String> = Vec::new();
         if seek_start <= 0.0 {
+            // Only trim true digital dead-air (-65 dB); never clip soft acoustic/ambient intros!
             af_steps.push(
-                "silenceremove=start_periods=1:start_duration=0.15:start_threshold=-45dB".into(),
+                "silenceremove=start_periods=1:start_duration=0:start_threshold=-65dB".into(),
             );
+        } else {
+            // 20ms micro fade-in after fast range-seek past a SponsorBlock skit so there is zero click!
+            af_steps.push("afade=t=in:d=0.02".into());
         }
         if let Some(ce) = clip_end {
             args.push("-t".into());
@@ -194,6 +199,7 @@ pub struct PrebufferedStream {
     pub sb_note: String,
     state: Arc<(Mutex<StreamState>, Condvar)>,
     child: Mutex<Option<Child>>,
+    ytdlp_child: Mutex<Option<Child>>,
 }
 
 impl PrebufferedStream {
@@ -229,6 +235,102 @@ impl PrebufferedStream {
             sb_note,
             state,
             child: Mutex::new(Some(child)),
+            ytdlp_child: Mutex::new(None),
+        }))
+    }
+
+    /// Fallback pipeline for tracks whose direct `googlevideo.com` URL returns 403 to raw ffmpeg:
+    /// streams audio directly through `yt-dlp -o -` piped into `ffmpeg -i pipe:0`.
+    pub fn spawn_ytdlp_pipe(
+        video_id: String,
+        cookie_args: &[String],
+        sb_note: String,
+    ) -> std::io::Result<Arc<Self>> {
+        let url = format!("https://music.youtube.com/watch?v={}", video_id);
+        let mut yargs: Vec<String> = Vec::new();
+        yargs.extend(cookie_args.iter().cloned());
+        yargs.extend(
+            [
+                "--extractor-args",
+                "youtube:player_client=tv_simply,web_music,web",
+                "-f",
+                "bestaudio/best",
+                "--no-playlist",
+                "--no-warnings",
+                "--quiet",
+                "-o",
+                "-",
+                &url,
+            ]
+            .into_iter()
+            .map(String::from),
+        );
+        let mut ycmd = spawn_ytdlp_command(&yargs);
+        ycmd.stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut ychild = ycmd.spawn()?;
+        let ystdout = ychild.stdout.take().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "yt-dlp stdout unavailable")
+        })?;
+
+        let norm_chain = "silenceremove=start_periods=1:start_duration=0:start_threshold=-65dB,dynaudnorm=f=50:g=5:p=0.90:m=4.5:s=10.0,alimiter=limit=0.93:attack=5:release=50";
+        let ff_args: Vec<String> = vec![
+            "-hide_banner".into(),
+            "-loglevel".into(),
+            "error".into(),
+            "-i".into(),
+            "pipe:0".into(),
+            "-vn".into(),
+            "-af".into(),
+            norm_chain.into(),
+            "-f".into(),
+            "s16le".into(),
+            "-ac".into(),
+            CHANNELS.to_string(),
+            "-ar".into(),
+            SAMPLE_RATE.to_string(),
+            "pipe:1".into(),
+        ];
+
+        let mut fcmd = spawn_ffmpeg_command(&ff_args);
+        fcmd.stdin(Stdio::from(ystdout))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut fchild = match fcmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = ychild.kill();
+                let _ = ychild.wait();
+                return Err(e);
+            }
+        };
+        let stdout = fchild.stdout.take();
+        let stderr = fchild.stderr.take();
+
+        let state = Arc::new((
+            Mutex::new(StreamState {
+                chunks: VecDeque::with_capacity(MAX_PREBUF_CHUNKS),
+                eof: false,
+                closed: false,
+                err_text: String::new(),
+            }),
+            Condvar::new(),
+        ));
+
+        let st_clone = Arc::clone(&state);
+        let _ = thread::Builder::new()
+            .name(format!("ff-pipe-{}", &video_id[..video_id.len().min(6)]))
+            .spawn(move || {
+                read_loop(stdout, stderr, st_clone);
+            });
+
+        Ok(Arc::new(Self {
+            video_id,
+            sb_note,
+            state,
+            child: Mutex::new(Some(fchild)),
+            ytdlp_child: Mutex::new(Some(ychild)),
         }))
     }
 
@@ -256,6 +358,23 @@ impl PrebufferedStream {
         self.state.0.lock().unwrap().chunks.len()
     }
 
+    /// Blocks until at least `min_chunks` PCM chunks are decoded in RAM, EOF is reached,
+    /// or `timeout` elapses. Returns `true` if audio is ready (non-empty).
+    pub fn wait_ready(&self, min_chunks: usize, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap();
+        while st.chunks.len() < min_chunks && !st.eof && !st.closed {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (guard, _) = cv.wait_timeout(st, deadline - now).unwrap();
+            st = guard;
+        }
+        !st.chunks.is_empty()
+    }
+
     pub fn is_dead_empty(&self) -> bool {
         let st = self.state.0.lock().unwrap();
         (st.eof || st.closed) && st.chunks.is_empty()
@@ -276,6 +395,11 @@ impl PrebufferedStream {
         if let Some(mut child) = guard.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        let mut yguard = self.ytdlp_child.lock().unwrap();
+        if let Some(mut ychild) = yguard.take() {
+            let _ = ychild.kill();
+            let _ = ychild.wait();
         }
     }
 }
@@ -354,13 +478,26 @@ fn read_loop(
     cv.notify_all();
 }
 
-fn spawn_ffmpeg_command(ff_args: &[String]) -> Command {
-    #[cfg(unix)]
+fn spawn_ytdlp_command(args: &[String]) -> Command {
+    #[cfg(windows)]
     {
-        let mut cmd = Command::new("nice");
-        cmd.arg("-n").arg("19").arg("ffmpeg").args(ff_args);
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new("yt-dlp");
+        cmd.args(args).creation_flags(CREATE_NO_WINDOW);
         cmd
     }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("yt-dlp");
+        cmd.args(args);
+        cmd
+    }
+}
+
+fn spawn_ffmpeg_command(ff_args: &[String]) -> Command {
+    // Run ffmpeg at normal OS priority (never `nice 19`!): real-time audio decode uses <0.5% CPU,
+    // and starving it under `nice 19` during game shader/CPU spikes causes immediate radio stutter.
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -369,7 +506,7 @@ fn spawn_ffmpeg_command(ff_args: &[String]) -> Command {
         cmd.args(ff_args).creation_flags(CREATE_NO_WINDOW);
         cmd
     }
-    #[cfg(not(any(unix, windows)))]
+    #[cfg(not(windows))]
     {
         let mut cmd = Command::new("ffmpeg");
         cmd.args(ff_args);

@@ -111,9 +111,11 @@ mod capture {
             })
         }
 
-        pub fn stop_and_collect(mut self) -> Vec<u8> {
-            // Keep 200ms release tail so the last syllable is never clipped
-            thread::sleep(Duration::from_millis(200));
+        pub fn stop_and_collect(mut self, grace_ms: u64) -> Vec<u8> {
+            // Keep a post-release grace tail so the last word/syllable is never clipped
+            if grace_ms > 0 {
+                thread::sleep(Duration::from_millis(grace_ms));
+            }
             let _ = self.child.kill();
             let _ = self.child.wait();
             if let Some(r) = self.reader.take() {
@@ -253,24 +255,33 @@ mod capture {
                 }
                 let _ = tx.send(Ok(()));
 
+                let mut next_idx = 0usize;
                 while !stop_c.load(Ordering::Acquire) {
                     let mut got_any = false;
-                    for (i, h) in hdrs.iter_mut().enumerate() {
-                        if (h.dw_flags & WHDR_DONE) != 0 {
-                            got_any = true;
-                            let n = (h.dw_bytes_recorded as usize).min(BUF_LEN);
-                            if n > 0 {
-                                let mut out = buf_c.lock().unwrap();
-                                if out.len() < MAX_CAPTURE_BYTES {
-                                    out.extend_from_slice(&storage[i][..n]);
-                                }
-                            }
-                            h.dw_bytes_recorded = 0;
-                            h.dw_flags &= !WHDR_DONE;
-                            unsafe {
-                                waveInAddBuffer(hwi, h, hdr_sz);
+                    let start = next_idx;
+                    for k in 0..N_BUFS {
+                        let idx = (start + k) % N_BUFS;
+                        let h = &mut hdrs[idx];
+                        let flags = unsafe { std::ptr::read_volatile(&h.dw_flags) };
+                        if (flags & WHDR_DONE) == 0 {
+                            break;
+                        }
+                        std::sync::atomic::fence(Ordering::Acquire);
+                        got_any = true;
+                        let n = (unsafe { std::ptr::read_volatile(&h.dw_bytes_recorded) } as usize)
+                            .min(BUF_LEN);
+                        if n > 0 {
+                            let mut out = buf_c.lock().unwrap();
+                            if out.len() < MAX_CAPTURE_BYTES {
+                                out.extend_from_slice(&storage[idx][..n]);
                             }
                         }
+                        unsafe {
+                            std::ptr::write_volatile(&mut h.dw_bytes_recorded, 0);
+                            std::ptr::write_volatile(&mut h.dw_flags, flags & !WHDR_DONE);
+                            waveInAddBuffer(hwi, h, hdr_sz);
+                        }
+                        next_idx = (idx + 1) % N_BUFS;
                     }
                     if !got_any {
                         thread::sleep(Duration::from_millis(10));
@@ -280,12 +291,16 @@ mod capture {
                 unsafe {
                     waveInReset(hwi);
                 }
-                for (i, h) in hdrs.iter_mut().enumerate() {
-                    let n = (h.dw_bytes_recorded as usize).min(BUF_LEN);
+                std::sync::atomic::fence(Ordering::Acquire);
+                for k in 0..N_BUFS {
+                    let idx = (next_idx + k) % N_BUFS;
+                    let h = &mut hdrs[idx];
+                    let n = (unsafe { std::ptr::read_volatile(&h.dw_bytes_recorded) } as usize)
+                        .min(BUF_LEN);
                     if n > 0 {
                         let mut out = buf_c.lock().unwrap();
                         if out.len() < MAX_CAPTURE_BYTES {
-                            out.extend_from_slice(&storage[i][..n]);
+                            out.extend_from_slice(&storage[idx][..n]);
                         }
                     }
                     unsafe {
@@ -316,9 +331,11 @@ mod capture {
             }
         }
 
-        pub fn stop_and_collect(mut self) -> Vec<u8> {
-            // Keep 200ms release tail so the last syllable is never clipped
-            thread::sleep(Duration::from_millis(200));
+        pub fn stop_and_collect(mut self, grace_ms: u64) -> Vec<u8> {
+            // Keep a post-release grace tail so the last word/syllable is never clipped
+            if grace_ms > 0 {
+                thread::sleep(Duration::from_millis(grace_ms));
+            }
             self.stop_flag.store(true, Ordering::Release);
             if let Some(w) = self.worker.take() {
                 let _ = w.join();
@@ -429,14 +446,25 @@ pub fn transcribe_google_web(stt_lang: &str, wav_bytes: &[u8]) -> String {
     {
         Ok(resp) => match resp.into_string() {
             Ok(body) => {
+                // Collect every recognized segment (keyed by result_index) so a brief pause
+                // between song title and artist never drops the second half.
+                let mut segments: std::collections::BTreeMap<usize, String> =
+                    std::collections::BTreeMap::new();
                 for line in body.lines() {
                     let trimmed = line.trim();
                     if trimmed.is_empty() {
                         continue;
                     }
                     if let Ok(v) = serde_json::from_str::<Value>(trimmed) {
+                        let base_idx = v
+                            .get("result_index")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0) as usize;
                         if let Some(arr) = v.get("result").and_then(|r| r.as_array()) {
-                            for item in arr {
+                            if !arr.is_empty() {
+                                segments.split_off(&(base_idx + arr.len()));
+                            }
+                            for (offset, item) in arr.iter().enumerate() {
                                 if let Some(t) = item
                                     .get("alternative")
                                     .and_then(|a| a.as_array())
@@ -446,14 +474,14 @@ pub fn transcribe_google_web(stt_lang: &str, wav_bytes: &[u8]) -> String {
                                 {
                                     let s = t.trim();
                                     if !s.is_empty() {
-                                        return s.to_string();
+                                        segments.insert(base_idx + offset, s.to_string());
                                     }
                                 }
                             }
                         }
                     }
                 }
-                String::new()
+                segments.into_values().collect::<Vec<_>>().join(" ")
             }
             Err(e) => {
                 log(&format!("Google Web Speech read error: {}", e));
